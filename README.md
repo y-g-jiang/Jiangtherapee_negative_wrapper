@@ -11,7 +11,7 @@ pnpm dev -- --port 4173
 
 打开 `http://127.0.0.1:4173/`。
 
-仓库包含 GitHub Pages 工作流；在仓库设置中将 Pages 来源设为 GitHub Actions 后，推送 `main` 会自动构建并部署 `dist`。
+仓库包含 GitHub Pages 工作流。在仓库设置中将 Pages 来源设为 GitHub Actions 后，到 Actions 手动运行 `Deploy GitHub Pages` 即可部署；每次推送 `main` 都会由 `Verify` 工作流验证构建。
 
 包含源码与预构建 `dist` 的完整发布包位于 `releases/Jiangtherapee_negative_wrapper-0.1.0.zip`。
 
