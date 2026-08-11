@@ -1,0 +1,22 @@
+DNG Shell Lab codec provenance
+==============================
+
+Generated assets:
+  joraw.js
+  SHA-256 B46C721AC1112FED3CE695B813D0AA42D08C3A06D01351FC049CE716F0DE0C8F
+
+  joraw.wasm
+  SHA-256 E69A26ABE23BB7F0493846982B68F4C8F8EC39E3EB4910F5B4DA53429D16C274
+
+Source of the validated build:
+  Jiangtherapeemaster/services/sonyCrawHqDecoder/wasm-build
+  from the 4knewjiangtherapee development workspace
+
+The wrapper derives from libraw-wasm (package metadata declares ISC). The
+decoder links LibRaw, which is offered upstream under CDDL 1.0 or LGPL 2.1.
+Copies of both LibRaw license texts are included beside these assets.
+
+This prototype records provenance and licenses, but it is not by itself a
+complete public redistribution bundle. Before deployment, publish the exact
+corresponding LibRaw source, local decoder changes, wrapper source, and build
+instructions required by the license selected for distribution.

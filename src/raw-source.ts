@@ -1,0 +1,140 @@
+import {
+  decodeUncompressedDngSource,
+  inspectDng,
+  type DecodedPixelSource,
+  type DngAnalysis,
+} from "./dng";
+
+export interface PixelSourceInspection {
+  fileName: string;
+  fileSize: number;
+  make: string;
+  model: string;
+  width: number;
+  height: number;
+  megapixels: number;
+  bitsPerSample: number;
+  rawPayloadBytes: number;
+  sourceFormat: string;
+  decoder: "direct" | "libraw-wasm";
+  cfaPatternHex: string | null;
+}
+
+interface WorkerResponse {
+  id: number;
+  ok: boolean;
+  data?: ArrayBuffer;
+  width?: number;
+  height?: number;
+  make?: string;
+  model?: string;
+  blackLevels?: number[];
+  whiteLevel?: number;
+  error?: string;
+}
+
+let requestId = 0;
+
+function extension(fileName: string): string {
+  return fileName.split(".").at(-1)?.toUpperCase() || "RAW";
+}
+
+function fromContainer(file: File, analysis: DngAnalysis): PixelSourceInspection {
+  const direct = analysis.compression === 1
+    && analysis.bitsPerSample === 16
+    && analysis.storage === "strips";
+  return {
+    fileName: file.name,
+    fileSize: file.size,
+    make: analysis.make,
+    model: analysis.model,
+    width: analysis.width,
+    height: analysis.height,
+    megapixels: analysis.megapixels,
+    bitsPerSample: analysis.bitsPerSample,
+    rawPayloadBytes: direct ? analysis.rawPayloadBytes : analysis.width * analysis.height * 2,
+    sourceFormat: `${extension(file.name)} / ${analysis.compressionName}`,
+    decoder: direct ? "direct" : "libraw-wasm",
+    cfaPatternHex: analysis.cfaPatternHex,
+  };
+}
+
+export async function inspectPixelSource(file: File): Promise<PixelSourceInspection> {
+  const buffer = await file.arrayBuffer();
+  try {
+    return fromContainer(file, inspectDng(buffer, file.name));
+  } catch (error) {
+    if (/\.dng$/i.test(file.name)) throw error;
+    return {
+      fileName: file.name,
+      fileSize: file.size,
+      make: "RAW",
+      model: file.name,
+      width: 0,
+      height: 0,
+      megapixels: 0,
+      bitsPerSample: 16,
+      rawPayloadBytes: 0,
+      sourceFormat: `${extension(file.name)} / COMPRESSED`,
+      decoder: "libraw-wasm",
+      cfaPatternHex: null,
+    };
+  }
+}
+
+function decodeWithWorker(file: File, onStatus?: (message: string) => void): Promise<WorkerResponse> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL("./raw-codec.worker.ts", import.meta.url), { type: "module" });
+    const id = ++requestId;
+    const finish = () => worker.terminate();
+    worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+      if (event.data.id !== id) return;
+      finish();
+      if (event.data.ok) resolve(event.data);
+      else reject(new Error(event.data.error || "RAW 解码失败"));
+    };
+    worker.onerror = (event) => {
+      finish();
+      reject(new Error(event.message || "RAW 解码 worker 失败"));
+    };
+    onStatus?.("正在载入 LibRaw WASM");
+    void file.arrayBuffer().then((buffer) => {
+      onStatus?.("正在解压 CFA 数组");
+      worker.postMessage({ id, buffer }, [buffer]);
+    }, (error) => {
+      finish();
+      reject(error);
+    });
+  });
+}
+
+export async function decodePixelSource(
+  file: File,
+  inspection: PixelSourceInspection,
+  onStatus?: (message: string) => void,
+): Promise<DecodedPixelSource> {
+  if (inspection.decoder === "direct") {
+    onStatus?.("正在读取未压缩 CFA 数组");
+    return decodeUncompressedDngSource(file);
+  }
+
+  const result = await decodeWithWorker(file, onStatus);
+  if (!result.data || !result.width || !result.height) throw new Error("WASM 解码结果不完整");
+  const data = new Uint16Array(result.data);
+  if (data.length !== result.width * result.height) throw new Error("WASM 解码尺寸校验失败");
+  return {
+    fileName: file.name,
+    fileSize: file.size,
+    make: result.make || inspection.make,
+    model: result.model || inspection.model,
+    width: result.width,
+    height: result.height,
+    megapixels: result.width * result.height / 1_000_000,
+    bitsPerSample: 16,
+    rawPayloadBytes: data.byteLength,
+    sourceFormat: inspection.sourceFormat,
+    decoder: "libraw-wasm",
+    cfaPatternHex: inspection.cfaPatternHex,
+    data,
+  };
+}

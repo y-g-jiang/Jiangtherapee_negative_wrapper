@@ -1,0 +1,4 @@
+public/codecs/LICENSE.LibRaw.* -whitespace
+*.wasm binary
+*.dngshell binary
+*.zip binary

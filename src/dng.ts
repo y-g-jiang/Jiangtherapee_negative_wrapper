@@ -1,0 +1,713 @@
+const TYPE_SIZES: Record<number, number> = {
+  1: 1,
+  2: 1,
+  3: 2,
+  4: 4,
+  5: 8,
+  6: 1,
+  7: 1,
+  8: 2,
+  9: 4,
+  10: 8,
+  11: 4,
+  12: 8,
+  13: 4,
+};
+
+const SHELL_MAGIC = new Uint8Array([68, 78, 71, 83, 72, 76, 49, 0]);
+const SHELL_HEADER_BYTES = 12;
+
+export interface ByteRange {
+  offset: number;
+  length: number;
+  blobOffset?: number;
+}
+
+export interface ShellRecord {
+  id: string;
+  file: string;
+  make: string;
+  model: string;
+  uniqueCameraModel: string | null;
+  sourceFileName: string;
+  sourceUrl: string | null;
+  license: string | null;
+  sourceSha256: string;
+  shellSha256: string;
+  originalBytes: number;
+  rawBytes: number;
+  shellPayloadBytes: number;
+  packageBytes: number;
+  shellRatio: number;
+  width: number;
+  height: number;
+  compression: number;
+  compressionName: string;
+  storage: string;
+  storageSegmentCount: number;
+  byteOrder: "little" | "big";
+  cfaPattern: { hex: string } | null;
+  blackLevel: unknown;
+  whiteLevel: unknown;
+  local?: boolean;
+}
+
+export interface ShellCatalog {
+  format: string;
+  shellCount: number;
+  shells: ShellRecord[];
+}
+
+interface ShellManifest {
+  format: "DNGSHL1";
+  sourceFileName: string;
+  sourceUrl: string | null;
+  license: string | null;
+  sourceSha256: string;
+  originalSize: number;
+  byteOrder: "little" | "big";
+  classicTiff: true;
+  make: string;
+  model: string;
+  uniqueCameraModel: string | null;
+  raw: {
+    ifdOffset: number;
+    width: number;
+    height: number;
+    bitsPerSample: number | number[];
+    compression: number;
+    compressionName: string;
+    photometric: number;
+    storage: "strips" | "tiles";
+    storageSegmentCount: number;
+    payloadBytes: number;
+    cfaPattern: { hex: string } | null;
+    blackLevel: unknown;
+    whiteLevel: unknown;
+  };
+  removedRanges: ByteRange[];
+  keptRanges: Required<ByteRange>[];
+  shellPayloadBytes: number;
+  removedRawBytes: number;
+}
+
+interface TiffEntry {
+  tag: number;
+  type: number;
+  count: number;
+  entryOffset: number;
+  valueFieldOffset: number;
+}
+
+interface TiffIfd {
+  offset: number;
+  entries: TiffEntry[];
+  nextOffset: number;
+  allocatedBytes: number;
+}
+
+export interface DngAnalysis {
+  fileName: string;
+  fileSize: number;
+  byteOrder: "little" | "big";
+  make: string;
+  model: string;
+  uniqueCameraModel: string | null;
+  rawIfdOffset: number;
+  width: number;
+  height: number;
+  megapixels: number;
+  bitsPerSample: number;
+  compression: number;
+  compressionName: string;
+  storage: "strips" | "tiles";
+  storageSegmentCount: number;
+  rawPayloadBytes: number;
+  shellBytes: number;
+  shellRatio: number;
+  cfaPatternHex: string | null;
+  rawRanges: ByteRange[];
+  reader: TiffReader;
+  rawIfd: TiffIfd;
+}
+
+export interface ExtractedShell {
+  analysis: DngAnalysis;
+  manifest: ShellManifest;
+  blob: Blob;
+  fileName: string;
+  record: ShellRecord;
+}
+
+export interface AppliedDng {
+  blob: Blob;
+  fileName: string;
+  width: number;
+  height: number;
+  outputBytes: number;
+  targetModel: string;
+}
+
+export interface DecodedPixelSource {
+  fileName: string;
+  fileSize: number;
+  make: string;
+  model: string;
+  width: number;
+  height: number;
+  megapixels: number;
+  bitsPerSample: 16;
+  rawPayloadBytes: number;
+  sourceFormat: string;
+  decoder: "direct" | "libraw-wasm";
+  cfaPatternHex: string | null;
+  data: Uint16Array;
+}
+
+function assertRange(condition: boolean, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+function typeSize(type: number): number {
+  const size = TYPE_SIZES[type];
+  if (!size) throw new Error(`不支持的 TIFF 数据类型 ${type}`);
+  return size;
+}
+
+function hex(bytes: Uint8Array): string {
+  return Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+function bytesFromHex(value: string): Uint8Array {
+  assertRange(value.length % 2 === 0, "十六进制字节串长度无效");
+  const bytes = new Uint8Array(value.length / 2);
+  for (let index = 0; index < bytes.length; index += 1) {
+    bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+function compressionName(value: number): string {
+  const names: Record<number, string> = {
+    1: "NONE",
+    7: "JPEG",
+    8: "DEFLATE",
+    34892: "JPEG_LOSSY",
+    52546: "JPEG_XL",
+  };
+  return names[value] ?? `TIFF_${value}`;
+}
+
+export class TiffReader {
+  readonly bytes: Uint8Array;
+  readonly view: DataView;
+  readonly littleEndian: boolean;
+  readonly byteOrder: "little" | "big";
+  readonly firstIfdOffset: number;
+
+  constructor(buffer: ArrayBuffer) {
+    this.bytes = new Uint8Array(buffer);
+    this.view = new DataView(buffer);
+    assertRange(this.bytes.length >= 8, "文件小于 TIFF 头部");
+    const marker = String.fromCharCode(this.bytes[0], this.bytes[1]);
+    assertRange(marker === "II" || marker === "MM", "不是 TIFF/DNG 文件");
+    this.littleEndian = marker === "II";
+    this.byteOrder = this.littleEndian ? "little" : "big";
+    const version = this.u16(2);
+    assertRange(version === 42, version === 43 ? "暂不支持 BigTIFF" : `未知 TIFF 版本 ${version}`);
+    this.firstIfdOffset = this.u32(4);
+  }
+
+  u16(offset: number): number {
+    assertRange(offset >= 0 && offset + 2 <= this.bytes.length, `越界读取 u16 @ ${offset}`);
+    return this.view.getUint16(offset, this.littleEndian);
+  }
+
+  u32(offset: number): number {
+    assertRange(offset >= 0 && offset + 4 <= this.bytes.length, `越界读取 u32 @ ${offset}`);
+    return this.view.getUint32(offset, this.littleEndian);
+  }
+
+  setU16(offset: number, value: number): void {
+    this.view.setUint16(offset, value, this.littleEndian);
+  }
+
+  setU32(offset: number, value: number): void {
+    this.view.setUint32(offset, value, this.littleEndian);
+  }
+
+  readIfd(offset: number): TiffIfd {
+    assertRange(offset > 0 && offset + 6 <= this.bytes.length, `IFD 偏移无效: ${offset}`);
+    const count = this.u16(offset);
+    const allocatedBytes = 2 + count * 12 + 4;
+    assertRange(offset + allocatedBytes <= this.bytes.length, `IFD @ ${offset} 越界`);
+    const entries: TiffEntry[] = [];
+    for (let index = 0; index < count; index += 1) {
+      const entryOffset = offset + 2 + index * 12;
+      entries.push({
+        tag: this.u16(entryOffset),
+        type: this.u16(entryOffset + 2),
+        count: this.u32(entryOffset + 4),
+        entryOffset,
+        valueFieldOffset: entryOffset + 8,
+      });
+    }
+    return {
+      offset,
+      entries,
+      nextOffset: this.u32(offset + 2 + count * 12),
+      allocatedBytes,
+    };
+  }
+
+  entryDataOffset(entry: TiffEntry): number {
+    const byteLength = typeSize(entry.type) * entry.count;
+    return byteLength <= 4 ? entry.valueFieldOffset : this.u32(entry.valueFieldOffset);
+  }
+
+  entryBytes(entry: TiffEntry): Uint8Array {
+    const length = typeSize(entry.type) * entry.count;
+    const offset = this.entryDataOffset(entry);
+    assertRange(offset >= 0 && offset + length <= this.bytes.length, `标签 ${entry.tag} 数据越界`);
+    return this.bytes.slice(offset, offset + length);
+  }
+
+  unsignedValues(entry: TiffEntry): number[] {
+    const offset = this.entryDataOffset(entry);
+    const values: number[] = [];
+    for (let index = 0; index < entry.count; index += 1) {
+      if (entry.type === 1 || entry.type === 7) values.push(this.bytes[offset + index]);
+      else if (entry.type === 3) values.push(this.u16(offset + index * 2));
+      else if (entry.type === 4 || entry.type === 13) values.push(this.u32(offset + index * 4));
+      else throw new Error(`标签 ${entry.tag} 不是无符号整数类型`);
+    }
+    return values;
+  }
+
+  tag(ifd: TiffIfd, code: number): TiffEntry | undefined {
+    return ifd.entries.find((entry) => entry.tag === code);
+  }
+
+  tagUnsigned(ifd: TiffIfd, code: number, fallback: number[] = []): number[] {
+    const entry = this.tag(ifd, code);
+    return entry ? this.unsignedValues(entry) : fallback;
+  }
+
+  tagAscii(ifd: TiffIfd, code: number, fallback: string): string {
+    const entry = this.tag(ifd, code);
+    if (!entry) return fallback;
+    const bytes = this.entryBytes(entry);
+    const end = bytes.indexOf(0);
+    return new TextDecoder("ascii").decode(end >= 0 ? bytes.slice(0, end) : bytes).trim() || fallback;
+  }
+
+  allIfds(): TiffIfd[] {
+    const queue = [this.firstIfdOffset];
+    const visited = new Set<number>();
+    const result: TiffIfd[] = [];
+    while (queue.length) {
+      const offset = queue.shift()!;
+      if (!offset || visited.has(offset)) continue;
+      visited.add(offset);
+      const ifd = this.readIfd(offset);
+      result.push(ifd);
+      if (ifd.nextOffset) queue.push(ifd.nextOffset);
+      for (const pointerTag of [330]) {
+        const pointer = this.tag(ifd, pointerTag);
+        if (pointer) queue.push(...this.unsignedValues(pointer));
+      }
+      assertRange(result.length < 128, "IFD 数量异常，已停止解析");
+    }
+    return result;
+  }
+
+  updateEntry(entry: TiffEntry, values: number[]): void {
+    let dataLength = 0;
+    if (entry.type === 1 || entry.type === 7) dataLength = values.length;
+    else if (entry.type === 3) dataLength = values.length * 2;
+    else if (entry.type === 4 || entry.type === 13) dataLength = values.length * 4;
+    else if (entry.type === 5) dataLength = values.length * 4;
+    else throw new Error(`标签 ${entry.tag} 类型 ${entry.type} 暂不支持改写`);
+    const expectedValues = entry.type === 5 ? entry.count * 2 : entry.count;
+    assertRange(values.length === expectedValues, `标签 ${entry.tag} 的值数量不兼容`);
+    const dataOffset = this.entryDataOffset(entry);
+    assertRange(dataOffset + dataLength <= this.bytes.length, `标签 ${entry.tag} 写入越界`);
+    for (let index = 0; index < values.length; index += 1) {
+      if (entry.type === 1 || entry.type === 7) this.bytes[dataOffset + index] = values[index];
+      else if (entry.type === 3) this.view.setUint16(dataOffset + index * 2, values[index], this.littleEndian);
+      else this.view.setUint32(dataOffset + index * 4, values[index], this.littleEndian);
+    }
+    if (dataLength < 4 && dataOffset === entry.valueFieldOffset) {
+      this.bytes.fill(0, dataOffset + dataLength, dataOffset + 4);
+    }
+  }
+
+  rewriteIfd(ifd: TiffIfd, entries: Uint8Array[]): void {
+    assertRange(entries.length <= ifd.entries.length, "重写后的 IFD 无法放入原空间");
+    this.setU16(ifd.offset, entries.length);
+    let cursor = ifd.offset + 2;
+    for (const entry of entries.sort((a, b) => {
+      const av = new DataView(a.buffer, a.byteOffset, a.byteLength).getUint16(0, this.littleEndian);
+      const bv = new DataView(b.buffer, b.byteOffset, b.byteLength).getUint16(0, this.littleEndian);
+      return av - bv;
+    })) {
+      this.bytes.set(entry, cursor);
+      cursor += 12;
+    }
+    this.setU32(cursor, ifd.nextOffset);
+    cursor += 4;
+    this.bytes.fill(0, cursor, ifd.offset + ifd.allocatedBytes);
+  }
+
+  packedEntry(entry: TiffEntry): Uint8Array {
+    return this.bytes.slice(entry.entryOffset, entry.entryOffset + 12);
+  }
+
+  inlineEntry(tag: number, type: 3 | 4, value: number): Uint8Array {
+    const bytes = new Uint8Array(12);
+    const view = new DataView(bytes.buffer);
+    view.setUint16(0, tag, this.littleEndian);
+    view.setUint16(2, type, this.littleEndian);
+    view.setUint32(4, 1, this.littleEndian);
+    if (type === 3) view.setUint16(8, value, this.littleEndian);
+    else view.setUint32(8, value, this.littleEndian);
+    return bytes;
+  }
+}
+
+function rangesFor(reader: TiffReader, ifd: TiffIfd): { mode: "strips" | "tiles"; ranges: ByteRange[] } {
+  const stripOffsets = reader.tag(ifd, 273);
+  const stripCounts = reader.tag(ifd, 279);
+  const tileOffsets = reader.tag(ifd, 324);
+  const tileCounts = reader.tag(ifd, 325);
+  let mode: "strips" | "tiles";
+  let offsets: number[];
+  let counts: number[];
+  if (stripOffsets && stripCounts) {
+    mode = "strips";
+    offsets = reader.unsignedValues(stripOffsets);
+    counts = reader.unsignedValues(stripCounts);
+  } else if (tileOffsets && tileCounts) {
+    mode = "tiles";
+    offsets = reader.unsignedValues(tileOffsets);
+    counts = reader.unsignedValues(tileCounts);
+  } else {
+    throw new Error("主 RAW IFD 没有完整的 strip/tile 表");
+  }
+  assertRange(offsets.length === counts.length && offsets.length > 0, "RAW 存储表不一致");
+  return { mode, ranges: offsets.map((offset, index) => ({ offset, length: counts[index] })) };
+}
+
+function mergeRanges(ranges: ByteRange[], fileSize: number): ByteRange[] {
+  const merged: ByteRange[] = [];
+  for (const range of [...ranges].sort((a, b) => a.offset - b.offset)) {
+    assertRange(range.offset >= 0 && range.length >= 0 && range.offset + range.length <= fileSize, "RAW 范围越界");
+    const previous = merged.at(-1);
+    if (previous && range.offset <= previous.offset + previous.length) {
+      previous.length = Math.max(previous.offset + previous.length, range.offset + range.length) - previous.offset;
+    } else {
+      merged.push({ ...range });
+    }
+  }
+  return merged;
+}
+
+function complementRanges(removed: ByteRange[], fileSize: number): ByteRange[] {
+  const kept: ByteRange[] = [];
+  let cursor = 0;
+  for (const range of removed) {
+    if (range.offset > cursor) kept.push({ offset: cursor, length: range.offset - cursor });
+    cursor = range.offset + range.length;
+  }
+  if (cursor < fileSize) kept.push({ offset: cursor, length: fileSize - cursor });
+  return kept;
+}
+
+export function inspectDng(buffer: ArrayBuffer, fileName = "local.dng"): DngAnalysis {
+  const reader = new TiffReader(buffer);
+  const ifds = reader.allIfds();
+  const candidates = ifds.filter((ifd) => {
+    const photometric = reader.tagUnsigned(ifd, 262, [-1])[0];
+    const newSubfileType = reader.tagUnsigned(ifd, 254, [0])[0];
+    return (photometric === 32803 || photometric === 34892) && (newSubfileType & 1) === 0;
+  });
+  assertRange(candidates.length === 1, `需要恰好一个主 RAW IFD，实际找到 ${candidates.length} 个`);
+  const rawIfd = candidates[0];
+  const root = reader.readIfd(reader.firstIfdOffset);
+  const width = reader.tagUnsigned(rawIfd, 256)[0];
+  const height = reader.tagUnsigned(rawIfd, 257)[0];
+  const bits = reader.tagUnsigned(rawIfd, 258)[0];
+  const compression = reader.tagUnsigned(rawIfd, 259)[0];
+  const { mode, ranges } = rangesFor(reader, rawIfd);
+  const merged = mergeRanges(ranges, buffer.byteLength);
+  const rawPayloadBytes = merged.reduce((sum, range) => sum + range.length, 0);
+  const cfaEntry = reader.tag(rawIfd, 33422);
+  return {
+    fileName,
+    fileSize: buffer.byteLength,
+    byteOrder: reader.byteOrder,
+    make: reader.tagAscii(root, 271, "Unknown"),
+    model: reader.tagAscii(root, 272, "Unknown"),
+    uniqueCameraModel: reader.tag(root, 50708) ? reader.tagAscii(root, 50708, "Unknown") : null,
+    rawIfdOffset: rawIfd.offset,
+    width,
+    height,
+    megapixels: (width * height) / 1_000_000,
+    bitsPerSample: bits,
+    compression,
+    compressionName: compressionName(compression),
+    storage: mode,
+    storageSegmentCount: ranges.length,
+    rawPayloadBytes,
+    shellBytes: buffer.byteLength - rawPayloadBytes,
+    shellRatio: (buffer.byteLength - rawPayloadBytes) / buffer.byteLength,
+    cfaPatternHex: cfaEntry ? hex(reader.entryBytes(cfaEntry)) : null,
+    rawRanges: ranges,
+    reader,
+    rawIfd,
+  };
+}
+
+async function sha256(value: Blob | ArrayBuffer): Promise<string> {
+  const buffer = value instanceof Blob ? await value.arrayBuffer() : value;
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  return hex(new Uint8Array(digest));
+}
+
+export async function extractDngShell(file: File): Promise<ExtractedShell> {
+  const buffer = await file.arrayBuffer();
+  const analysis = inspectDng(buffer, file.name);
+  const removed = mergeRanges(analysis.rawRanges, file.size);
+  const kept = complementRanges(removed, file.size);
+  let blobOffset = 0;
+  const keptRanges = kept.map((range) => {
+    const value = { ...range, blobOffset } as Required<ByteRange>;
+    blobOffset += range.length;
+    return value;
+  });
+  const manifest: ShellManifest = {
+    format: "DNGSHL1",
+    sourceFileName: file.name,
+    sourceUrl: null,
+    license: null,
+    sourceSha256: await sha256(buffer),
+    originalSize: file.size,
+    byteOrder: analysis.byteOrder,
+    classicTiff: true,
+    make: analysis.make,
+    model: analysis.model,
+    uniqueCameraModel: analysis.uniqueCameraModel,
+    raw: {
+      ifdOffset: analysis.rawIfdOffset,
+      width: analysis.width,
+      height: analysis.height,
+      bitsPerSample: analysis.bitsPerSample,
+      compression: analysis.compression,
+      compressionName: analysis.compressionName,
+      photometric: analysis.reader.tagUnsigned(analysis.rawIfd, 262)[0],
+      storage: analysis.storage,
+      storageSegmentCount: analysis.storageSegmentCount,
+      payloadBytes: analysis.rawPayloadBytes,
+      cfaPattern: analysis.cfaPatternHex ? { hex: analysis.cfaPatternHex } : null,
+      blackLevel: null,
+      whiteLevel: analysis.reader.tagUnsigned(analysis.rawIfd, 50717, []),
+    },
+    removedRanges: removed,
+    keptRanges,
+    shellPayloadBytes: blobOffset,
+    removedRawBytes: analysis.rawPayloadBytes,
+  };
+  const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+  const header = new Uint8Array(SHELL_HEADER_BYTES);
+  header.set(SHELL_MAGIC);
+  new DataView(header.buffer).setUint32(8, manifestBytes.length, true);
+  const parts: BlobPart[] = [header, manifestBytes];
+  for (const range of kept) parts.push(file.slice(range.offset, range.offset + range.length));
+  const blob = new Blob(parts, { type: "application/x-dng-shell" });
+  const fileName = `${file.name.replace(/\.dng$/i, "")}.dngshell`;
+  const record: ShellRecord = {
+    id: `local-${manifest.sourceSha256.slice(0, 16)}`,
+    file: fileName,
+    make: analysis.make,
+    model: analysis.model,
+    uniqueCameraModel: analysis.uniqueCameraModel,
+    sourceFileName: file.name,
+    sourceUrl: null,
+    license: null,
+    sourceSha256: manifest.sourceSha256,
+    shellSha256: await sha256(blob),
+    originalBytes: file.size,
+    rawBytes: analysis.rawPayloadBytes,
+    shellPayloadBytes: blobOffset,
+    packageBytes: blob.size,
+    shellRatio: blob.size / file.size,
+    width: analysis.width,
+    height: analysis.height,
+    compression: analysis.compression,
+    compressionName: analysis.compressionName,
+    storage: analysis.storage,
+    storageSegmentCount: analysis.storageSegmentCount,
+    byteOrder: analysis.byteOrder,
+    cfaPattern: analysis.cfaPatternHex ? { hex: analysis.cfaPatternHex } : null,
+    blackLevel: null,
+    whiteLevel: manifest.raw.whiteLevel,
+    local: true,
+  };
+  return { analysis, manifest, blob, fileName, record };
+}
+
+export async function readShellPackage(blob: Blob): Promise<{ manifest: ShellManifest; payload: Uint8Array }> {
+  const data = new Uint8Array(await blob.arrayBuffer());
+  assertRange(data.length >= SHELL_HEADER_BYTES, "壳包头部不完整");
+  assertRange(SHELL_MAGIC.every((value, index) => data[index] === value), "不是 DNGSHL1 壳包");
+  const manifestLength = new DataView(data.buffer).getUint32(8, true);
+  const end = SHELL_HEADER_BYTES + manifestLength;
+  assertRange(end <= data.length, "壳包 manifest 越界");
+  const manifest = JSON.parse(new TextDecoder().decode(data.slice(SHELL_HEADER_BYTES, end))) as ShellManifest;
+  assertRange(manifest.format === "DNGSHL1", "壳包版本不兼容");
+  return { manifest, payload: data.slice(end) };
+}
+
+function collectUncompressedRaw(source: DngAnalysis): Uint8Array {
+  assertRange(source.compression === 1, "当前浏览器套壳仅支持 Compression=1 的未压缩源 DNG");
+  assertRange(source.bitsPerSample === 16, "当前浏览器套壳仅支持 16 位源 DNG");
+  assertRange(source.storage === "strips", "当前浏览器套壳仅支持 strip 源 DNG");
+  const expected = source.width * source.height * 2;
+  const total = source.rawRanges.reduce((sum, range) => sum + range.length, 0);
+  assertRange(total === expected, `RAW payload 为 ${total} 字节，预期 ${expected} 字节`);
+  const raw = new Uint8Array(total);
+  let cursor = 0;
+  for (const range of source.rawRanges) {
+    raw.set(source.reader.bytes.subarray(range.offset, range.offset + range.length), cursor);
+    cursor += range.length;
+  }
+  return raw;
+}
+
+function swapUint16Bytes(bytes: Uint8Array): void {
+  for (let index = 0; index < bytes.length; index += 2) {
+    const value = bytes[index];
+    bytes[index] = bytes[index + 1];
+    bytes[index + 1] = value;
+  }
+}
+
+const HOST_IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([0x0102]).buffer)[0] === 0x02;
+
+function uint16BytesForOrder(data: Uint16Array, byteOrder: "little" | "big"): Uint8Array {
+  const bytes = new Uint8Array(data.byteLength);
+  bytes.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+  if ((byteOrder === "little") !== HOST_IS_LITTLE_ENDIAN) swapUint16Bytes(bytes);
+  return bytes;
+}
+
+export async function decodeUncompressedDngSource(file: File): Promise<DecodedPixelSource> {
+  const buffer = await file.arrayBuffer();
+  const analysis = inspectDng(buffer, file.name);
+  const rawBytes = collectUncompressedRaw(analysis);
+  if ((analysis.byteOrder === "little") !== HOST_IS_LITTLE_ENDIAN) swapUint16Bytes(rawBytes);
+  const data = new Uint16Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength / 2);
+  return {
+    fileName: file.name,
+    fileSize: file.size,
+    make: analysis.make,
+    model: analysis.model,
+    width: analysis.width,
+    height: analysis.height,
+    megapixels: analysis.megapixels,
+    bitsPerSample: 16,
+    rawPayloadBytes: data.byteLength,
+    sourceFormat: "DNG / NONE",
+    decoder: "direct",
+    cfaPatternHex: analysis.cfaPatternHex,
+    data,
+  };
+}
+
+function patchGeometry(reader: TiffReader, rawIfd: TiffIfd, source: DecodedPixelSource): void {
+  const widthEntry = reader.tag(rawIfd, 256);
+  const heightEntry = reader.tag(rawIfd, 257);
+  if (widthEntry) reader.updateEntry(widthEntry, [source.width]);
+  if (heightEntry) reader.updateEntry(heightEntry, [source.height]);
+
+  const cropOrigin = reader.tag(rawIfd, 50719);
+  if (cropOrigin) reader.updateEntry(cropOrigin, cropOrigin.type === 5 ? [0, 1, 0, 1] : [0, 0]);
+  const cropSize = reader.tag(rawIfd, 50720);
+  if (cropSize) {
+    reader.updateEntry(
+      cropSize,
+      cropSize.type === 5 ? [source.width, 1, source.height, 1] : [source.width, source.height],
+    );
+  }
+  const activeArea = reader.tag(rawIfd, 50829);
+  if (activeArea) reader.updateEntry(activeArea, [0, 0, source.height, source.width]);
+  if (source.cfaPatternHex) {
+    const targetCfa = reader.tag(rawIfd, 33422);
+    const sourceCfa = bytesFromHex(source.cfaPatternHex);
+    if (targetCfa) {
+      assertRange(targetCfa.count === sourceCfa.length, "源与目标 CFA 周期不兼容");
+      reader.updateEntry(targetCfa, Array.from(sourceCfa));
+    }
+  }
+}
+
+function rewriteRawStorage(reader: TiffReader, rawIfd: TiffIfd, stripOffset: number, source: DecodedPixelSource, rawBytes: number): void {
+  const removed = new Set([259, 273, 278, 279, 322, 323, 324, 325, 51022]);
+  const entries = rawIfd.entries.filter((entry) => !removed.has(entry.tag)).map((entry) => reader.packedEntry(entry));
+  entries.push(reader.inlineEntry(259, 3, 1));
+  entries.push(reader.inlineEntry(273, 4, stripOffset));
+  entries.push(reader.inlineEntry(278, 4, source.height));
+  entries.push(reader.inlineEntry(279, 4, rawBytes));
+  reader.rewriteIfd(rawIfd, entries);
+}
+
+function removeStaleDigests(reader: TiffReader): void {
+  const root = reader.readIfd(reader.firstIfdOffset);
+  const removed = new Set([50781, 50972, 51111]);
+  const entries = root.entries.filter((entry) => !removed.has(entry.tag)).map((entry) => reader.packedEntry(entry));
+  reader.rewriteIfd(root, entries);
+}
+
+export async function applyDecodedRawShell(source: DecodedPixelSource, shellBlob: Blob): Promise<AppliedDng> {
+  assertRange(source.data.length === source.width * source.height, "解码后的 RAW 样本数与尺寸不一致");
+  const { manifest, payload } = await readShellPackage(shellBlob);
+  const raw = uint16BytesForOrder(source.data, manifest.byteOrder);
+
+  const removedIsTail = manifest.removedRanges.length === 1
+    && manifest.removedRanges[0].offset + manifest.removedRanges[0].length === manifest.originalSize
+    && manifest.keptRanges.every((range) => range.offset + range.length <= manifest.removedRanges[0].offset);
+  const baseSize = removedIsTail ? manifest.removedRanges[0].offset : manifest.originalSize;
+  const stripOffset = (baseSize + 3) & ~3;
+  const output = new Uint8Array(stripOffset + raw.length);
+  for (const range of manifest.keptRanges) {
+    if (range.offset >= baseSize) continue;
+    const length = Math.min(range.length, baseSize - range.offset);
+    output.set(payload.subarray(range.blobOffset, range.blobOffset + length), range.offset);
+  }
+  output.set(raw, stripOffset);
+
+  const reader = new TiffReader(output.buffer);
+  const rawIfd = reader.readIfd(manifest.raw.ifdOffset);
+  patchGeometry(reader, rawIfd, source);
+  rewriteRawStorage(reader, rawIfd, stripOffset, source, raw.length);
+  removeStaleDigests(reader);
+
+  const outputAnalysis = inspectDng(output.buffer, "output.dng");
+  assertRange(outputAnalysis.width === source.width && outputAnalysis.height === source.height, "输出尺寸回读失败");
+  assertRange(outputAnalysis.rawPayloadBytes === raw.length, "输出 RAW 字节数回读失败");
+  const target = manifest.uniqueCameraModel || `${manifest.make} ${manifest.model}`;
+  const safeTarget = target.replace(/[^a-zA-Z0-9._-]+/g, "-");
+  const sourceStem = source.fileName.replace(/\.[^.]+$/, "");
+  return {
+    blob: new Blob([output], { type: "image/x-adobe-dng" }),
+    fileName: `${sourceStem}_in_${safeTarget}_shell.dng`,
+    width: source.width,
+    height: source.height,
+    outputBytes: output.length,
+    targetModel: target,
+  };
+}
+
+export async function applyDngShell(sourceFile: File, shellBlob: Blob): Promise<AppliedDng> {
+  return applyDecodedRawShell(await decodeUncompressedDngSource(sourceFile), shellBlob);
+}

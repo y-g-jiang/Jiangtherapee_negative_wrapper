@@ -1,0 +1,19 @@
+{
+  "name": "dng-shell-lab",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "smoke:codec": "node scripts/smoke-codec.mjs"
+  },
+  "dependencies": {
+    "lucide": "^1.31.0"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "vite": "^8.2.1"
+  }
+}
