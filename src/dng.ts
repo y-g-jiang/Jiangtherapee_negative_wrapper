@@ -49,7 +49,8 @@ export interface ShellRecord {
   cfaPattern: { hex: string } | null;
   blackLevel: number[] | null;
   blackLevelRepeatDim?: number[];
-  whiteLevel: number[];
+  // Scalar in the published catalog, array when read back off a shell.
+  whiteLevel: number[] | number;
   local?: boolean;
 }
 
@@ -84,8 +85,11 @@ interface ShellManifest {
     payloadBytes: number;
     cfaPattern: { hex: string } | null;
     blackLevel: number[] | null;
+    // TIFF type of tag 50714, so a rational black level never has to be
+    // guessed from the value count. Absent in the published shells.
+    blackLevelType?: number | null;
     blackLevelRepeatDim?: number[];
-    whiteLevel: number[];
+    whiteLevel: number[] | number;
   };
   removedRanges: ByteRange[];
   keptRanges: Required<ByteRange>[];
@@ -129,6 +133,7 @@ export interface DngAnalysis {
   shellRatio: number;
   cfaPatternHex: string | null;
   blackLevel: number[] | null;
+  blackLevelType: number | null;
   blackLevelRepeatDim: number[];
   whiteLevel: number[];
   rawRanges: ByteRange[];
@@ -151,6 +156,12 @@ export interface AppliedDng {
   height: number;
   outputBytes: number;
   targetModel: string;
+  levelMapping: {
+    sourceBlack: number[];
+    sourceWhite: number;
+    shellBlack: number[];
+    shellWhite: number;
+  } | null;
 }
 
 export interface DecodedPixelSource {
@@ -166,6 +177,12 @@ export interface DecodedPixelSource {
   sourceFormat: string;
   decoder: "direct" | "libraw-wasm";
   cfaPatternHex: string | null;
+  // Black level per position of the 2x2 CFA cell, in row-major visible-area
+  // order: (0,0), (0,1), (1,0), (1,1). Deliberately not LibRaw's per-colour
+  // cblack order, which cannot be mapped to positions without `filters`.
+  blackLevel2x2: [number, number, number, number] | null;
+  whiteLevel: number | null;
+  notes?: string[];
   data: Uint16Array;
 }
 
@@ -482,6 +499,7 @@ export function inspectDng(buffer: ArrayBuffer, fileName = "local.dng"): DngAnal
     shellRatio: (buffer.byteLength - rawPayloadBytes) / buffer.byteLength,
     cfaPatternHex: cfaEntry ? hex(reader.entryBytes(cfaEntry)) : null,
     blackLevel: blackEntry ? reader.levelValues(blackEntry) : null,
+    blackLevelType: blackEntry ? blackEntry.type : null,
     blackLevelRepeatDim: reader.tagUnsigned(rawIfd, 50713, []),
     whiteLevel: reader.tagUnsigned(rawIfd, 50717, []),
     rawRanges: ranges,
@@ -532,6 +550,7 @@ export async function extractDngShell(file: File): Promise<ExtractedShell> {
       payloadBytes: analysis.rawPayloadBytes,
       cfaPattern: analysis.cfaPatternHex ? { hex: analysis.cfaPatternHex } : null,
       blackLevel: analysis.blackLevel,
+      blackLevelType: analysis.blackLevelType,
       blackLevelRepeatDim: analysis.blackLevelRepeatDim,
       whiteLevel: analysis.whiteLevel,
     },
@@ -618,10 +637,112 @@ function swapUint16Bytes(bytes: Uint8Array): void {
 
 const HOST_IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([0x0102]).buffer)[0] === 0x02;
 
-function uint16BytesForOrder(data: Uint16Array, byteOrder: "little" | "big"): Uint8Array {
-  const bytes = new Uint8Array(data.byteLength);
-  bytes.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-  if ((byteOrder === "little") !== HOST_IS_LITTLE_ENDIAN) swapUint16Bytes(bytes);
+type Levels2x2 = [number, number, number, number];
+
+interface LevelMapping {
+  sourceBlack: Levels2x2;
+  sourceWhite: number;
+  shellBlack: Levels2x2;
+  shellWhite: number;
+}
+
+// A rational BlackLevel has an even value count, a positive denominator in
+// every odd slot, and twice as many values as cells. Only needed for shells
+// written before blackLevelType was recorded.
+function looksRational(values: number[], repeatDim: number[] | undefined): boolean {
+  if (values.length % 2 !== 0) return false;
+  for (let index = 1; index < values.length; index += 2) {
+    if (!(values[index] > 0)) return false;
+  }
+  if (repeatDim && repeatDim.length === 2) return values.length === 2 * repeatDim[0] * repeatDim[1];
+  return values.length === 2 || values.length === 8;
+}
+
+// Expands BlackLevel + BlackLevelRepeatDim to one value per position of the
+// 2x2 CFA cell, in row-major order.
+export function decodeBlackLevel(
+  values: number[] | null | undefined,
+  repeatDim: number[] | undefined,
+  type: number | null | undefined,
+): Levels2x2 | null {
+  if (!values || values.length === 0) return null;
+  let numbers = values;
+  if (type === 5 || (type == null && looksRational(values, repeatDim))) {
+    numbers = [];
+    for (let index = 0; index < values.length; index += 2) numbers.push(values[index] / values[index + 1]);
+  }
+  let rows: number;
+  let cols: number;
+  if (repeatDim && repeatDim.length === 2 && repeatDim[0] * repeatDim[1] === numbers.length) {
+    [rows, cols] = repeatDim;
+  } else if (numbers.length === 1) {
+    rows = 1;
+    cols = 1;
+  } else if (numbers.length === 2) {
+    rows = 1;
+    cols = 2;
+  } else if (numbers.length === 4) {
+    rows = 2;
+    cols = 2;
+  } else {
+    return null;
+  }
+  const at = (row: number, col: number) => numbers[(row % rows) * cols + (col % cols)];
+  return [at(0, 0), at(0, 1), at(1, 0), at(1, 1)];
+}
+
+export function decodeWhiteLevel(value: number[] | number | null | undefined): number | null {
+  const values = Array.isArray(value) ? value : value == null ? [] : [value];
+  for (const item of values) {
+    const number = Number(item);
+    if (Number.isFinite(number) && number > 0) return number;
+  }
+  return null;
+}
+
+// Writes the CFA array in the shell's byte order, optionally rescaling each
+// 2x2 cell position from the source's levels onto the shell's. Fused into a
+// single pass so a 100 MP frame never needs a third full-size buffer, and
+// never mutates the caller's array (re-applying a shell must be repeatable).
+function encodeRawBytes(
+  data: Uint16Array,
+  width: number,
+  byteOrder: "little" | "big",
+  mapping: LevelMapping | null,
+): Uint8Array {
+  const bytes = new Uint8Array(data.length * 2);
+  const little = byteOrder === "little";
+  const lowOffset = little ? 0 : 1;
+  const highOffset = little ? 1 : 0;
+
+  if (!mapping) {
+    for (let index = 0; index < data.length; index += 1) {
+      const value = data[index];
+      bytes[index * 2 + lowOffset] = value & 0xff;
+      bytes[index * 2 + highOffset] = value >>> 8;
+    }
+    return bytes;
+  }
+
+  const scale: number[] = [];
+  for (let cell = 0; cell < 4; cell += 1) {
+    const span = mapping.sourceWhite - mapping.sourceBlack[cell];
+    assertRange(span > 0, `源白电平 ${mapping.sourceWhite} 不大于黑电平 ${mapping.sourceBlack[cell]}`);
+    scale.push((mapping.shellWhite - mapping.shellBlack[cell]) / span);
+  }
+
+  const height = data.length / width;
+  let index = 0;
+  for (let y = 0; y < height; y += 1) {
+    const rowCell = (y & 1) * 2;
+    for (let x = 0; x < width; x += 1, index += 1) {
+      const cell = rowCell + (x & 1);
+      const scaled = Math.round((data[index] - mapping.sourceBlack[cell]) * scale[cell] + mapping.shellBlack[cell]);
+      const value = scaled < 0 ? 0 : scaled > 65535 ? 65535 : scaled;
+      bytes[index * 2 + lowOffset] = value & 0xff;
+      bytes[index * 2 + highOffset] = value >>> 8;
+    }
+  }
   return bytes;
 }
 
@@ -644,6 +765,8 @@ export async function decodeUncompressedDngSource(file: File): Promise<DecodedPi
     sourceFormat: "DNG / NONE",
     decoder: "direct",
     cfaPatternHex: analysis.cfaPatternHex,
+    blackLevel2x2: decodeBlackLevel(analysis.blackLevel, analysis.blackLevelRepeatDim, analysis.blackLevelType),
+    whiteLevel: decodeWhiteLevel(analysis.whiteLevel),
     data,
   };
 }
@@ -704,7 +827,16 @@ function removeStaleDigests(reader: TiffReader): void {
 export async function applyDecodedRawShell(source: DecodedPixelSource, shellBlob: Blob): Promise<AppliedDng> {
   assertRange(source.data.length === source.width * source.height, "解码后的 RAW 样本数与尺寸不一致");
   const { manifest, payload } = await readShellPackage(shellBlob);
-  const raw = uint16BytesForOrder(source.data, manifest.byteOrder);
+
+  // The shell's colour profile, matrices and levels stay as they are; the
+  // pixels are mapped onto the shell's black/white points instead. Skipped
+  // when either side's levels are unknown, which leaves the pixels verbatim.
+  const shellBlack = decodeBlackLevel(manifest.raw.blackLevel, manifest.raw.blackLevelRepeatDim, manifest.raw.blackLevelType);
+  const shellWhite = decodeWhiteLevel(manifest.raw.whiteLevel);
+  const mapping: LevelMapping | null = source.blackLevel2x2 && source.whiteLevel && shellBlack && shellWhite
+    ? { sourceBlack: source.blackLevel2x2, sourceWhite: source.whiteLevel, shellBlack, shellWhite }
+    : null;
+  const raw = encodeRawBytes(source.data, source.width, manifest.byteOrder, mapping);
 
   const removedIsTail = manifest.removedRanges.length === 1
     && manifest.removedRanges[0].offset + manifest.removedRanges[0].length === manifest.originalSize
@@ -738,6 +870,9 @@ export async function applyDecodedRawShell(source: DecodedPixelSource, shellBlob
     height: source.height,
     outputBytes: output.length,
     targetModel: target,
+    levelMapping: mapping
+      ? { sourceBlack: mapping.sourceBlack, sourceWhite: mapping.sourceWhite, shellBlack: mapping.shellBlack, shellWhite: mapping.shellWhite }
+      : null,
   };
 }
 

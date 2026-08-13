@@ -646,6 +646,23 @@ p {
   background: #fbeeed;
 }
 
+.note-message {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 9px 10px;
+  border-radius: 4px;
+  font-size: 10px;
+  color: var(--blue);
+  background: var(--blue-soft);
+}
+
+.note-message svg {
+  flex: 0 0 auto;
+  width: 15px;
+}
+
 .capability-band {
   display: grid;
   grid-template-columns: 210px minmax(0, 1fr);

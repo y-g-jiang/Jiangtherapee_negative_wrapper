@@ -484,6 +484,15 @@ applyButton.addEventListener("click", async () => {
     output = await applyDecodedRawShell(decoded, shell);
     sourceResult.insertAdjacentHTML("beforeend", `
       <div class="output-result"><i data-lucide="file-archive"></i><div><span>输出</span><strong>${escapeHtml(output.fileName)}</strong><small>${output.width}×${output.height} · ${formatBytes(output.outputBytes)}</small></div></div>`);
+    // Cropping and level remapping both change the pixels that get written, so
+    // neither may happen silently.
+    for (const note of decoded.notes ?? []) {
+      sourceResult.insertAdjacentHTML("beforeend", `<div class="note-message"><i data-lucide="crop"></i><span>${escapeHtml(note)}</span></div>`);
+    }
+    const mapping = output.levelMapping;
+    sourceResult.insertAdjacentHTML("beforeend", mapping
+      ? `<div class="note-message"><i data-lucide="sliders"></i><span>像素已从源电平 ${escapeHtml(mapping.sourceBlack.join("/"))}–${mapping.sourceWhite} 线性映射到壳电平 ${escapeHtml(mapping.shellBlack.join("/"))}–${mapping.shellWhite}</span></div>`
+      : `<div class="note-message"><i data-lucide="alert-triangle"></i><span>源或壳缺少黑/白电平，像素逐位写入，未做电平对齐</span></div>`);
     downloadOutputButton.hidden = false;
     applyState.textContent = "已生成";
     applyState.className = "tool-state success";

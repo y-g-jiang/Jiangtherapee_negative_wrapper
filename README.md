@@ -13,34 +13,54 @@ pnpm dev -- --port 4173
 
 仓库包含 GitHub Pages 工作流。在仓库设置中将 Pages 来源设为 GitHub Actions 后，到 Actions 手动运行 `Deploy GitHub Pages` 即可部署；每次推送 `main` 都会由 `Verify` 工作流验证构建。
 
-包含源码与预构建 `dist` 的完整发布包位于 `releases/Jiangtherapee_negative_wrapper-0.1.0.zip`。
+包含源码与预构建 `dist` 的完整发布包位于 `releases/Jiangtherapee_negative_wrapper-0.1.0.zip`（早于本轮修复）。
 
 ## 当前能力
 
 - 读取 classic TIFF DNG 和 SubIFD 树。
-- 从主 CFA/LinearRaw IFD 删除 strip/tile payload，导出 `DNGSHL1`。
+- 从主 CFA/LinearRaw IFD 删除 strip/tile payload，导出 `DNGSHL1`，同时记录壳的
+  BlackLevel（SHORT/LONG/RATIONAL 三种类型）、BlackLevelRepeatDim 与 WhiteLevel。
 - 将本地壳包保存到 IndexedDB，或使用公开 CC0 壳库。
 - 首屏只读取 `catalog.json`；公开 `.dngshell` 由用户在界面选择，并在下载或生成时懒加载到浏览器内存缓存。
 - 未压缩 16-bit strip DNG 直接读取，不经过 codec。
 - 压缩 RAW 通过独立 worker 中的 LibRaw WASM 执行 `unpack()`，直接取得未去马赛克 `uint16` CFA 数组。
-- 已接入 `4knewjiangtherapee` 中验证过的 Sony cRAW HQ / ARW6 解码构建，同时保留该 LibRaw 构建支持的其他格式。
+- codec 由**未经修改的上游 LibRaw 0.22.0** 构建（含 Sony ARW6 / cRAW HQ、Nikon HE 等
+  上游已支持的格式），构建源与说明见 [`codec-build/`](codec-build/)。
+- 按 LibRaw 报告的可见区裁切，去掉遮蔽边与 tile padding；裁切自可见区原点开始，
+  因此不移动 CFA phase。少数解码路径若未给出可见区，则按边缘统计判定 padding。
+- CFA phase 取自 LibRaw 的 `filters`/`cdesc`，以可见区左上角为原点。
+- 像素按 2×2 CFA 位置逐通道线性映射到目标壳的 BlackLevel/WhiteLevel，壳的电平标签与
+  色彩配置保持不变。源或壳缺少电平时不做映射，界面上会明确标出走的是哪一条。
 - 自动处理目标大小端、几何标签、CFA、storage tags 和失效 digest。
-- 输出使用单个未压缩 `uint16` strip，保留目标壳的 BlackLevel、WhiteLevel 和色彩配置。
+- 输出使用单个未压缩 16-bit strip，并相应改写 BitsPerSample。
+- 删除壳的 OpcodeList1/2/3——它们是壳相机的镜头与坏点校正，不适用于另一台相机的像素。
 
-## Codec 冒烟测试
+## 验证
 
 ```powershell
+node --experimental-strip-types scripts/verify-shell.mjs
+node --experimental-strip-types scripts/verify-roundtrip.mjs "C:\path\to\input.ARW"
 pnpm smoke:codec -- "C:\path\to\input.raw"
 ```
 
-测试会在 Node.js 中载入与浏览器相同的 `joraw.js/.wasm`，调用 `getRawImage()`，并校验返回样本数是否等于 `raw_width × raw_height`。
+- `verify-shell.mjs` 用合成像素套真实壳，再用**独立实现的** TIFF 解析器回读，
+  校验位深、压缩、几何、CFA、OpcodeList、电平映射与像素。
+- `verify-roundtrip.mjs` 走完整链路：解码真实 RAW → 套壳 → 把产出的 DNG 交回
+  **LibRaw** 解析，逐像素比对电平映射结果。用 LibRaw 而不是本项目自己的读取器做基准，
+  是为了避免用写入方自己的读取器验证写入方。
+- `smoke:codec` 载入与浏览器相同的 `joraw.js/.wasm`，打印 raw/可见区尺寸、margin、
+  CFA 与电平。
 
 ## 明确限制
 
-- 当前只输出单平面 Bayer/CFA DNG；三平面、X-Trans、浮点 RAW 不能直接套入 Bayer 壳。
+- 当前只输出单平面 Bayer/CFA DNG；三平面、X-Trans、浮点 RAW 不能直接套入 Bayer 壳
+  （codec 会明确报错而不是静默产出错误结果）。
 - Classic TIFF 壳要求恰好一个主 RAW IFD；暂不支持 BigTIFF。
-- 对无法从 TIFF 容器读出 CFA phase 的厂商 RAW，当前按目标壳 CFA 处理；Sony ARW/DNG 的 CFA 标签可直接保留。
+- 源动态范围大于壳时，电平映射会丢精度（例如 15871 级映射到 K-r 壳的 3966 级约丢 2 bit）；
+  反方向无损。这是选定的语义：壳的标签一个字节不动。
+- 壳的 RAW payload 若不在文件尾部，输出会在原 payload 位置留下等长空洞
+  （PENTAX K-r 壳约 11.8 MB）。不影响正确性，仅浪费体积。
 - 24 MP 解码数组约 48 MB；96 MP 约 192 MB。worker 会在解码后终止，但封装阶段仍需要数组和输出缓冲同时驻留。
-- 公开部署前必须按选择的 LibRaw 许可证补齐对应源码、构建脚本与修改记录。当前 codec 的来源和哈希见 `public/codecs/NOTICE.txt`。
+- codec 的来源、哈希、构建方式与许可见 `public/codecs/NOTICE.txt`。
 
 This product includes DNG technology under license by Adobe.

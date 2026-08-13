@@ -3,3 +3,4 @@ dist/
 .tmp-smoke/
 devserver.*.log
 *.local
+codec-build/obj/

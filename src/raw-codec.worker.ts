@@ -1,23 +1,32 @@
+import { cropInPlace, planCrop, type CodecSizes } from "./raw-crop";
+
 interface DecodeRequest {
   id: number;
   buffer: ArrayBuffer;
 }
 
-interface CodecModule {
-  LibRaw?: new () => CodecInstance;
-  JoRaw?: new () => CodecInstance;
+interface CodecMetadata {
+  camera_make: string;
+  camera_model: string;
+  sizes: CodecSizes;
+  idata: { filters: number; cdesc: string; colors: number };
+  cfa: { bayer: boolean; reason?: string; dng_pattern_hex?: string };
+  levels: { effective_black_2x2: number[]; effective_white: number; maximum: number };
 }
 
 interface CodecInstance {
   open(buffer: Uint8Array, settings: Record<string, unknown>): void;
-  metadata(fullOutput: boolean): Record<string, any>;
+  metadata(): CodecMetadata;
   getRawImage(): { data: Uint16Array; width: number; height: number };
-  getBlackLevels?: () => Record<string, any>;
   delete?: () => void;
-  close?: () => void;
 }
 
-interface CodecResponse {
+interface CodecModule {
+  LibRaw: new () => CodecInstance;
+  librawVersion(): string;
+}
+
+export interface CodecResponse {
   id: number;
   ok: boolean;
   data?: ArrayBuffer;
@@ -25,8 +34,11 @@ interface CodecResponse {
   height?: number;
   make?: string;
   model?: string;
-  blackLevels?: number[];
-  whiteLevel?: number;
+  cfaPatternHex?: string | null;
+  blackLevel2x2?: number[] | null;
+  whiteLevel?: number | null;
+  librawVersion?: string;
+  notes?: string[];
   error?: string;
 }
 
@@ -39,25 +51,6 @@ interface WorkerScope {
 const workerScope = globalThis as unknown as WorkerScope;
 
 let modulePromise: Promise<CodecModule> | null = null;
-
-function firstPositive(...values: unknown[]): number | undefined {
-  for (const value of values) {
-    if (Array.isArray(value)) {
-      const nested = firstPositive(...value);
-      if (nested !== undefined) return nested;
-      continue;
-    }
-    const number = Number(value);
-    if (Number.isFinite(number) && number > 0) return number;
-  }
-  return undefined;
-}
-
-function fourNumbers(value: unknown): number[] | null {
-  if (!value || typeof (value as ArrayLike<unknown>).length !== "number") return null;
-  const numbers = Array.from(value as ArrayLike<unknown>, Number).slice(0, 4);
-  return numbers.length === 4 && numbers.every(Number.isFinite) ? numbers : null;
-}
 
 async function getModule(): Promise<CodecModule> {
   if (!modulePromise) {
@@ -78,72 +71,56 @@ async function getModule(): Promise<CodecModule> {
 workerScope.onmessage = async (event: MessageEvent<DecodeRequest>) => {
   const { id, buffer } = event.data;
   let raw: CodecInstance | null = null;
+  const notes: string[] = [];
   try {
     const module = await getModule();
-    const RawClass = module.LibRaw || module.JoRaw;
-    if (!RawClass) throw new Error("WASM 中没有 LibRaw/JoRaw 类");
-
-    raw = new RawClass();
+    raw = new module.LibRaw();
     raw.open(new Uint8Array(buffer), {});
-    const metadata = raw.metadata(true) || {};
-    const rawImage = raw.getRawImage();
-    if (!rawImage?.data || !rawImage.width || !rawImage.height) {
-      throw new Error("LibRaw 没有返回 CFA 数组");
+
+    const image = raw.getRawImage();
+    const meta = raw.metadata();
+    const sizes = meta.sizes;
+
+    if (image.data.length !== image.width * image.height) {
+      throw new Error(`LibRaw 返回 ${image.data.length} 个样本，预期 ${image.width * image.height}`);
+    }
+    if (!meta.cfa.bayer) {
+      throw new Error(`源不是 3 色 Bayer 马赛克（${meta.cfa.reason || "未知"}），无法套入 Bayer 壳`);
     }
 
-    const expectedSamples = rawImage.width * rawImage.height;
-    if (rawImage.data.length !== expectedSamples) {
-      throw new Error(`LibRaw 返回 ${rawImage.data.length} 个样本，预期 ${expectedSamples}`);
-    }
+    const black = meta.levels.effective_black_2x2;
+    const plan = planCrop(image.data, sizes, black);
+    notes.push(...plan.notes);
+    const { width, height } = plan;
 
-    let blackInfo: Record<string, any> = {};
-    try {
-      blackInfo = raw.getBlackLevels?.() || {};
-    } catch {
-      // Some LibRaw builds expose metadata but not the optional black-level helper.
-    }
-    const colorData = metadata.color_data || {};
-    const dngLevels = colorData.dng_levels || {};
-    const blackLevels = fourNumbers(blackInfo.dng_cblack)
-      || fourNumbers(blackInfo.cblack)
-      || fourNumbers(colorData.cblack_rawpy_style)
-      || fourNumbers(dngLevels.dng_cblack)
-      || [Number(colorData.black) || 0, Number(colorData.black) || 0, Number(colorData.black) || 0, Number(colorData.black) || 0];
-    const whiteLevel = firstPositive(
-      dngLevels.dng_whitelevel,
-      colorData.maximum,
-      blackInfo.maximum,
-      colorData.fmaximum,
-      colorData.data_maximum,
-    ) || 16383;
+    // Cropping starts at the visible origin, which is where LibRaw's COLOR()
+    // and therefore the reported CFA pattern are indexed from.
+    const cropped = cropInPlace(image.data, image.width, plan.left, plan.top, width, height);
+    const output = cropped.slice();
+    const dataBuffer = output.buffer as ArrayBuffer;
 
-    const data = rawImage.data.byteOffset === 0
-      && rawImage.data.byteLength === rawImage.data.buffer.byteLength
-      ? rawImage.data
-      : rawImage.data.slice();
-    const dataBuffer = data.buffer as ArrayBuffer;
-    const response: CodecResponse = {
+    workerScope.postMessage({
       id,
       ok: true,
       data: dataBuffer,
-      width: rawImage.width,
-      height: rawImage.height,
-      make: String(metadata.camera_make || "Unknown"),
-      model: String(metadata.camera_model || "Unknown"),
-      blackLevels,
-      whiteLevel,
-    };
-    workerScope.postMessage(response, { transfer: [dataBuffer] });
+      width,
+      height,
+      make: meta.camera_make || "Unknown",
+      model: meta.camera_model || "Unknown",
+      cfaPatternHex: meta.cfa.dng_pattern_hex ?? null,
+      blackLevel2x2: black,
+      whiteLevel: meta.levels.effective_white || meta.levels.maximum || null,
+      librawVersion: module.librawVersion(),
+      notes,
+    }, { transfer: [dataBuffer] });
   } catch (error) {
-    const response: CodecResponse = {
+    workerScope.postMessage({
       id,
       ok: false,
       error: error instanceof Error ? error.message : String(error),
-    };
-    workerScope.postMessage(response);
+    });
   } finally {
-    if (typeof raw?.delete === "function") raw.delete();
-    else if (typeof raw?.close === "function") raw.close();
+    raw?.delete?.();
   }
 };
 

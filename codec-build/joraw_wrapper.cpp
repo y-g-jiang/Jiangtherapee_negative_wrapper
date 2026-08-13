@@ -21,19 +21,8 @@ using emscripten::val;
 
 namespace {
 
-val makeArray(const int *values, int count) {
-  val array = val::array();
-  for (int index = 0; index < count; index += 1) array.set(index, values[index]);
-  return array;
-}
-
-val makeArray(const unsigned *values, int count) {
-  val array = val::array();
-  for (int index = 0; index < count; index += 1) array.set(index, values[index]);
-  return array;
-}
-
-val makeArray(const float *values, int count) {
+template <typename T>
+val makeArray(const T *values, int count) {
   val array = val::array();
   for (int index = 0; index < count; index += 1) array.set(index, values[index]);
   return array;

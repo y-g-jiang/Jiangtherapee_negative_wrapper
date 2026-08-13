@@ -101,6 +101,48 @@ function check(label, actual, expected) {
   }
 }
 
+// Levels are mapped per position of the 2x2 CFA cell. Written out here from
+// the spec rather than shared with src/dng.ts, so a change in the implementation
+// has to be justified against this statement of intent.
+function expectedRescale(value, cell, source, shell) {
+  const scaled = Math.round(
+    ((value - source.black[cell]) * (shell.white - shell.black[cell])) / (source.white - source.black[cell])
+      + shell.black[cell],
+  );
+  return Math.min(65535, Math.max(0, scaled));
+}
+
+async function verifyRescale(shellFile, shellLevels) {
+  console.log(`\n=== ${shellFile} <- synthetic with source levels ===`);
+  const shellBytes = fs.readFileSync(path.join(SHELL_DIR, shellFile));
+  const source = syntheticSource(64, 48, null);
+  const sourceLevels = { black: [512, 512, 512, 512], white: 16383 };
+  source.blackLevel2x2 = sourceLevels.black;
+  source.whiteLevel = sourceLevels.white;
+  const original = source.data.slice();
+
+  const applied = await applyDecodedRawShell(source, new Blob([shellBytes]));
+  const out = new Uint8Array(await applied.blob.arrayBuffer());
+  const tiff = readTiff(out);
+  const samples = readStripSamples(out, tiff, rawIfdOf(tiff));
+
+  check("levelMapping reported", applied.levelMapping !== null, true);
+  check("shell black used", applied.levelMapping?.shellBlack, shellLevels.black);
+  check("shell white used", applied.levelMapping?.shellWhite, shellLevels.white);
+  check("source array untouched", Array.from(original.slice(0, 8)), Array.from(source.data.slice(0, 8)));
+
+  let firstBad = -1;
+  for (let i = 0; i < samples.length; i += 1) {
+    const cell = (((i / 64) | 0) & 1) * 2 + (i % 64 & 1);
+    if (samples[i] !== expectedRescale(original[i], cell, sourceLevels, shellLevels)) { firstBad = i; break; }
+  }
+  check("pixels match the mapping", firstBad, -1);
+  if (firstBad >= 0) {
+    const cell = (((firstBad / 64) | 0) & 1) * 2 + (firstBad % 64 & 1);
+    console.log(`       at ${firstBad} (cell ${cell}): got ${samples[firstBad]}, want ${expectedRescale(original[firstBad], cell, sourceLevels, shellLevels)}`);
+  }
+}
+
 function syntheticSource(width, height, cfaPatternHex) {
   // A deterministic ramp that is unique per pixel modulo 65536, so any
   // transposition, stride error or truncation shows up as a mismatch.
@@ -119,6 +161,8 @@ function syntheticSource(width, height, cfaPatternHex) {
     sourceFormat: "SYNTHETIC / NONE",
     decoder: "direct",
     cfaPatternHex,
+    blackLevel2x2: null,
+    whiteLevel: null,
     data,
   };
 }
@@ -176,6 +220,11 @@ async function verifyShell(shellFile, { width, height, cfaPatternHex }) {
 
 await verifyShell("PENTAX_K-r_IMGP4425.dngshell", { width: 64, height: 48, cfaPatternHex: "02010100" });
 await verifyShell("DJI_FC6310_DJI_0220.dngshell", { width: 64, height: 48, cfaPatternHex: "00010102" });
+
+// 12-bit shell with a per-position black level, and a 16-bit shell whose black
+// level is stored as rationals: the two shapes the decoder has to handle.
+await verifyRescale("PENTAX_K-r_IMGP4425.dngshell", { black: [64, 63, 63, 64], white: 4030 });
+await verifyRescale("DJI_FC6310_DJI_0220.dngshell", { black: [3198, 3193, 3193, 3198], white: 65535 });
 
 console.log(`\n${checks - failures}/${checks} checks passed`);
 process.exit(failures ? 1 : 0);

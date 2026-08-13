@@ -28,8 +28,11 @@ interface WorkerResponse {
   height?: number;
   make?: string;
   model?: string;
-  blackLevels?: number[];
-  whiteLevel?: number;
+  cfaPatternHex?: string | null;
+  blackLevel2x2?: number[] | null;
+  whiteLevel?: number | null;
+  librawVersion?: string;
+  notes?: string[];
   error?: string;
 }
 
@@ -134,7 +137,17 @@ export async function decodePixelSource(
     rawPayloadBytes: data.byteLength,
     sourceFormat: inspection.sourceFormat,
     decoder: "libraw-wasm",
-    cfaPatternHex: inspection.cfaPatternHex,
+    // LibRaw's CFA pattern is indexed from the visible origin the worker just
+    // cropped to, so it beats a container tag read before cropping.
+    cfaPatternHex: result.cfaPatternHex ?? inspection.cfaPatternHex,
+    blackLevel2x2: normaliseLevels(result.blackLevel2x2),
+    whiteLevel: result.whiteLevel ?? null,
+    notes: result.notes,
     data,
   };
+}
+
+function normaliseLevels(values: number[] | null | undefined): [number, number, number, number] | null {
+  if (!values || values.length !== 4 || !values.every((value) => Number.isFinite(value))) return null;
+  return [values[0], values[1], values[2], values[3]];
 }
