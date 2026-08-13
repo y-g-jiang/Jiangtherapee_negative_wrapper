@@ -47,8 +47,9 @@ export interface ShellRecord {
   storageSegmentCount: number;
   byteOrder: "little" | "big";
   cfaPattern: { hex: string } | null;
-  blackLevel: unknown;
-  whiteLevel: unknown;
+  blackLevel: number[] | null;
+  blackLevelRepeatDim?: number[];
+  whiteLevel: number[];
   local?: boolean;
 }
 
@@ -82,8 +83,9 @@ interface ShellManifest {
     storageSegmentCount: number;
     payloadBytes: number;
     cfaPattern: { hex: string } | null;
-    blackLevel: unknown;
-    whiteLevel: unknown;
+    blackLevel: number[] | null;
+    blackLevelRepeatDim?: number[];
+    whiteLevel: number[];
   };
   removedRanges: ByteRange[];
   keptRanges: Required<ByteRange>[];
@@ -126,6 +128,9 @@ export interface DngAnalysis {
   shellBytes: number;
   shellRatio: number;
   cfaPatternHex: string | null;
+  blackLevel: number[] | null;
+  blackLevelRepeatDim: number[];
+  whiteLevel: number[];
   rawRanges: ByteRange[];
   reader: TiffReader;
   rawIfd: TiffIfd;
@@ -280,6 +285,19 @@ export class TiffReader {
       else if (entry.type === 3) values.push(this.u16(offset + index * 2));
       else if (entry.type === 4 || entry.type === 13) values.push(this.u32(offset + index * 4));
       else throw new Error(`标签 ${entry.tag} 不是无符号整数类型`);
+    }
+    return values;
+  }
+
+  // BlackLevel (50714) is SHORT, LONG or RATIONAL depending on the vendor: the
+  // DJI shells store rationals, the PENTAX shell stores shorts. Rationals are
+  // kept as flat numerator/denominator pairs, matching the published shells.
+  levelValues(entry: TiffEntry): number[] {
+    if (entry.type !== 5) return this.unsignedValues(entry);
+    const offset = this.entryDataOffset(entry);
+    const values: number[] = [];
+    for (let index = 0; index < entry.count * 2; index += 1) {
+      values.push(this.u32(offset + index * 4));
     }
     return values;
   }
@@ -442,6 +460,7 @@ export function inspectDng(buffer: ArrayBuffer, fileName = "local.dng"): DngAnal
   const merged = mergeRanges(ranges, buffer.byteLength);
   const rawPayloadBytes = merged.reduce((sum, range) => sum + range.length, 0);
   const cfaEntry = reader.tag(rawIfd, 33422);
+  const blackEntry = reader.tag(rawIfd, 50714);
   return {
     fileName,
     fileSize: buffer.byteLength,
@@ -462,6 +481,9 @@ export function inspectDng(buffer: ArrayBuffer, fileName = "local.dng"): DngAnal
     shellBytes: buffer.byteLength - rawPayloadBytes,
     shellRatio: (buffer.byteLength - rawPayloadBytes) / buffer.byteLength,
     cfaPatternHex: cfaEntry ? hex(reader.entryBytes(cfaEntry)) : null,
+    blackLevel: blackEntry ? reader.levelValues(blackEntry) : null,
+    blackLevelRepeatDim: reader.tagUnsigned(rawIfd, 50713, []),
+    whiteLevel: reader.tagUnsigned(rawIfd, 50717, []),
     rawRanges: ranges,
     reader,
     rawIfd,
@@ -509,8 +531,9 @@ export async function extractDngShell(file: File): Promise<ExtractedShell> {
       storageSegmentCount: analysis.storageSegmentCount,
       payloadBytes: analysis.rawPayloadBytes,
       cfaPattern: analysis.cfaPatternHex ? { hex: analysis.cfaPatternHex } : null,
-      blackLevel: null,
-      whiteLevel: analysis.reader.tagUnsigned(analysis.rawIfd, 50717, []),
+      blackLevel: analysis.blackLevel,
+      blackLevelRepeatDim: analysis.blackLevelRepeatDim,
+      whiteLevel: analysis.whiteLevel,
     },
     removedRanges: removed,
     keptRanges,
@@ -549,7 +572,8 @@ export async function extractDngShell(file: File): Promise<ExtractedShell> {
     storageSegmentCount: analysis.storageSegmentCount,
     byteOrder: analysis.byteOrder,
     cfaPattern: analysis.cfaPatternHex ? { hex: analysis.cfaPatternHex } : null,
-    blackLevel: null,
+    blackLevel: analysis.blackLevel,
+    blackLevelRepeatDim: analysis.blackLevelRepeatDim,
     whiteLevel: manifest.raw.whiteLevel,
     local: true,
   };
@@ -652,8 +676,17 @@ function patchGeometry(reader: TiffReader, rawIfd: TiffIfd, source: DecodedPixel
 }
 
 function rewriteRawStorage(reader: TiffReader, rawIfd: TiffIfd, stripOffset: number, source: DecodedPixelSource, rawBytes: number): void {
-  const removed = new Set([259, 273, 278, 279, 322, 323, 324, 325, 51022]);
+  const samplesPerPixel = reader.tagUnsigned(rawIfd, 277, [1])[0];
+  assertRange(samplesPerPixel === 1, `目标壳每像素 ${samplesPerPixel} 个采样，当前只支持单平面 CFA 壳`);
+
+  // 258 must be rewritten: we always emit uncompressed 16-bit samples, while a
+  // shell may come from a 12- or 14-bit source. Leaving the shell's value makes
+  // a parser read the strip as packed data and shred the whole frame.
+  // 51008/51009 are the shell camera's lens and defect corrections; they do not
+  // apply to another camera's pixels.
+  const removed = new Set([258, 259, 273, 278, 279, 322, 323, 324, 325, 51008, 51009, 51022]);
   const entries = rawIfd.entries.filter((entry) => !removed.has(entry.tag)).map((entry) => reader.packedEntry(entry));
+  entries.push(reader.inlineEntry(258, 3, 16));
   entries.push(reader.inlineEntry(259, 3, 1));
   entries.push(reader.inlineEntry(273, 4, stripOffset));
   entries.push(reader.inlineEntry(278, 4, source.height));
