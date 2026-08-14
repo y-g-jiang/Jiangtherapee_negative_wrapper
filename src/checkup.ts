@@ -46,8 +46,8 @@ export function buildCheckup(source: PixelSourceInspection, record: ShellRecord)
     source: known ? `${source.width}×${source.height}` : "解码后确定",
     shell: `${record.width}×${record.height}`,
     note: known
-      ? "输出按源尺寸写入，壳的几何标签会跟着改"
-      : "压缩 RAW 的可见区由 LibRaw 在解码时给出",
+      ? "输出就是源的尺寸，壳的尺寸不构成限制"
+      : "压缩 RAW 的可见区由 LibRaw 在解码时给出，输出仍按源尺寸",
   });
 
   const sourceCfa = source.cfaPatternHex;

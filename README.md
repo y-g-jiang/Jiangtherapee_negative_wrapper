@@ -2,7 +2,9 @@
 
 纯浏览器 DNG 壳库、脱数组与直接套壳原型。照片文件只在本地浏览器中处理，不上传服务器。
 
-## 本地运行
+## 运行
+
+本地：
 
 ```powershell
 pnpm install
@@ -10,6 +12,13 @@ pnpm dev -- --port 4173
 ```
 
 打开 `http://127.0.0.1:4173/`。
+
+部署成网页：`.github/workflows/deploy-pages.yml` 是手动触发的（`workflow_dispatch`）。
+在仓库 Settings → Pages 把来源设为 GitHub Actions，再到 Actions 跑一次即可。
+
+**部署到线上不改变隐私性**：LibRaw 编译成 WebAssembly 在浏览器的 Web Worker 里解码，
+套壳、改 IFD、生成文件全在内存中完成，服务器只负责把静态文件发过来。这个程序没有后端
+可以上传照片。
 
 仓库包含 GitHub Pages 工作流。在仓库设置中将 Pages 来源设为 GitHub Actions 后，到 Actions 手动运行 `Deploy GitHub Pages` 即可部署；每次推送 `main` 都会由 `Verify` 工作流验证构建。
 

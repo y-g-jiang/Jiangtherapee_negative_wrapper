@@ -195,9 +195,10 @@ button {
 .camera-card {
   position: relative;
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
   gap: 12px;
-  padding: 14px 15px 13px;
+  padding: 15px 16px;
   border: 1px solid var(--line);
   border-radius: 7px;
   background: var(--panel);

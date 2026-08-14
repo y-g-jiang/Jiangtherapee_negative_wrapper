@@ -7,7 +7,7 @@ import {
   type ShellCatalog,
   type ShellRecord,
 } from "./dng.ts";
-import { buildCheckup, cfaValues, formatCfa, shellLevels, type CheckRow } from "./checkup.ts";
+import { buildCheckup, cfaValues, formatCfa, type CheckRow } from "./checkup.ts";
 import { getShell, listShells, removeShell, saveShell, type StoredShell } from "./library.ts";
 import { decodePixelSource, inspectPixelSource, type PixelSourceInspection } from "./raw-source.ts";
 import "./style.css";
@@ -41,6 +41,7 @@ app.innerHTML = `
     <section class="stage">
       <div class="stage-head">
         <h2><span class="stage-index">壳</span>目标相机</h2>
+        <span class="stage-note">任意尺寸的源都能套，输出保持源本身的像素尺寸</span>
         <button class="more-toggle" id="toggle-more" hidden>更多壳</button>
       </div>
       <div class="camera-grid" id="cameras"></div>
@@ -192,12 +193,12 @@ function readout(entries: [string, string][]): string {
 
 /* ----------------------------------------------------------------- cameras */
 
+// Just the identity. Sensor geometry and levels are deliberately absent: seeing
+// "8424×5632" on a card reads as a requirement, when in fact the output always
+// takes the source's dimensions and the shell's own size constrains nothing.
+// The numbers that do matter for a given pairing show up in the check-up.
 function cameraCard(record: ShellRecord, location: "public" | "local"): string {
   const selected = selection?.record.id === record.id && selection.location === location;
-  const levels = shellLevels(record);
-  const black = levels.black ? Math.max(...levels.black) : null;
-  const range = levels.white && black !== null ? `${black}–${levels.white}` : "未记录";
-  const megapixels = (record.width * record.height) / 1e6;
   return `
     <button class="camera-card" type="button" aria-pressed="${selected}"
             data-shell-id="${escapeHtml(record.id)}" data-location="${location}">
@@ -208,16 +209,9 @@ function cameraCard(record: ShellRecord, location: "public" | "local"): string {
           <span>${escapeHtml(record.make)}</span>
         </span>
       </span>
-      <span class="camera-specs">
-        <span>${record.width}×${record.height}</span><span>${megapixels.toFixed(1)} MP</span>
-        <span>${formatCfa(record.cfaPattern?.hex)}</span><span>电平 ${range}</span>
-      </span>
-      <span class="camera-foot">
-        <span>壳 ${formatBytes(record.packageBytes)}</span>
-        ${location === "local"
-          ? '<span class="card-delete" role="button" tabindex="0" title="删除本地壳"><i data-lucide="trash-2"></i></span>'
-          : `<span>${(record.shellRatio * 100).toFixed(2)}% 原体积</span>`}
-      </span>
+      ${location === "local"
+        ? '<span class="card-delete" role="button" tabindex="0" title="删除本地壳"><i data-lucide="trash-2"></i></span>'
+        : ""}
     </button>`;
 }
 
