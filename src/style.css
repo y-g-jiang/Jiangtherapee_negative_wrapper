@@ -546,6 +546,57 @@ button {
   font-size: 12px;
 }
 
+.batch {
+  margin-top: 14px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.batch-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 15px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-sunk);
+}
+
+.batch-head strong {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.batch-head span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.batch-row {
+  display: grid;
+  grid-template-columns: 10px minmax(120px, 1fr) minmax(160px, 2fr);
+  gap: 12px;
+  align-items: center;
+  padding: 7px 15px;
+  font-size: 12px;
+}
+
+.batch-row + .batch-row {
+  border-top: 1px solid var(--panel-sunk);
+}
+
+.batch-name {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.batch-detail {
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
 .note-message,
 .error-message {
   display: flex;

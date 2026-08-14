@@ -53,9 +53,9 @@ app.innerHTML = `
         <span class="stage-note" id="source-state">待载入</span>
       </div>
       <label class="dropzone" id="source-drop" for="source-file">
-        <input id="source-file" type="file" accept=".dng,.arw,.rw2,.nef,.raf,.cr2,.cr3,image/x-adobe-dng" />
+        <input id="source-file" type="file" multiple accept=".dng,.arw,.rw2,.nef,.raf,.cr2,.cr3,image/x-adobe-dng" />
         <strong>拖入或选择 RAW / DNG</strong>
-        <span>未压缩 DNG 直读，压缩 RAW 交给 worker 里的 LibRaw</span>
+        <span>可多选，逐张排队处理；未压缩 DNG 直读，压缩 RAW 交给 worker 里的 LibRaw</span>
       </label>
       <div id="source-readout"></div>
     </section>
@@ -119,11 +119,25 @@ const saveShellButton = document.querySelector<HTMLButtonElement>("#save-shell")
 const downloadShellButton = document.querySelector<HTMLButtonElement>("#download-shell")!;
 const statusbar = document.querySelector<HTMLElement>("#statusbar")!;
 
+declare global {
+  interface Window {
+    showDirectoryPicker?: (options?: { mode?: "read" | "readwrite" }) => Promise<FileSystemDirectoryHandle>;
+  }
+}
+
+interface BatchResult {
+  file: string;
+  output?: string;
+  bytes?: number;
+  mapped?: boolean;
+  error?: string;
+}
+
 let catalog: ShellCatalog = { format: "", shellCount: 0, shells: [] };
 let localShells: StoredShell[] = [];
 let selection: Selection | null = null;
 let extracted: ExtractedShell | null = null;
-let sourceFile: File | null = null;
+let sourceFiles: File[] = [];
 let sourceAnalysis: PixelSourceInspection | null = null;
 let output: AppliedDng | null = null;
 let showMore = false;
@@ -293,7 +307,7 @@ function checkRow(row: CheckRow): string {
 }
 
 function renderCheckup(): void {
-  applyButton.disabled = !selection || !sourceFile || !sourceAnalysis;
+  applyButton.disabled = !selection || !sourceFiles.length || !sourceAnalysis;
   if (!selection || !sourceAnalysis) {
     checkupPanel.innerHTML = `<div class="checkup-empty">${
       !selection && !sourceAnalysis ? "选一台目标相机，再放入像素源。"
@@ -311,30 +325,35 @@ function renderCheckup(): void {
 
 /* ------------------------------------------------------------------ source */
 
-async function handleSource(file: File): Promise<void> {
-  sourceFile = file;
+async function handleSource(files: File[]): Promise<void> {
+  if (!files.length) return;
+  sourceFiles = files;
   sourceAnalysis = null;
   output = null;
   downloadOutputButton.hidden = true;
   outputReadout.innerHTML = "";
   sourceDrop.classList.add("loading");
   sourceState.textContent = "检查中";
-  setStatus(`正在检查 ${file.name}`, true);
+  setStatus(`正在检查 ${files.length > 1 ? `${files.length} 个文件` : files[0].name}`, true);
   try {
-    sourceAnalysis = await inspectPixelSource(file);
+    // The check-up is read off the first file; every file is still checked for
+    // real as it is processed.
+    sourceAnalysis = await inspectPixelSource(files[0]);
     const analysis = sourceAnalysis;
+    const total = files.reduce((sum, file) => sum + file.size, 0);
     sourceReadout.innerHTML = readout([
-      ["文件", analysis.fileName],
+      ["文件", files.length > 1 ? `${files.length} 个（按第 1 张预判）` : analysis.fileName],
       ["机型", analysis.model],
       ["尺寸", analysis.width ? `${analysis.width}×${analysis.height}` : "解码后确定"],
       ["格式", analysis.sourceFormat],
       ["路径", analysis.decoder === "direct" ? "直接读取" : "LibRaw worker"],
-      ["大小", formatBytes(analysis.fileSize)],
+      ["大小", formatBytes(total)],
     ]);
-    sourceState.textContent = analysis.decoder === "direct" ? "可直读" : "需解码";
+    sourceState.textContent = files.length > 1 ? `${files.length} 张待处理` : analysis.decoder === "direct" ? "可直读" : "需解码";
+    applyButton.textContent = files.length > 1 ? `生成 ${files.length} 张 DNG` : "生成 DNG";
     setStatus("像素源就绪");
   } catch (error) {
-    sourceFile = null;
+    sourceFiles = [];
     sourceState.textContent = "无法读取";
     sourceReadout.innerHTML = `<div class="error-message"><i data-lucide="alert-triangle"></i><span>${escapeHtml(error instanceof Error ? error.message : error)}</span></div>`;
     setStatus("像素源检查失败");
@@ -382,19 +401,96 @@ function renderOutput(applied: AppliedDng, notes: string[]): void {
   refreshIcons();
 }
 
+function renderBatch(results: BatchResult[], total: number, toFolder: boolean): void {
+  const done = results.length;
+  const failed = results.filter((item) => item.error).length;
+  outputReadout.innerHTML = `
+    <div class="batch">
+      <div class="batch-head">
+        <strong>${done} / ${total} 张</strong>
+        <span>${toFolder ? "写入所选文件夹" : "逐张下载"}${failed ? ` · ${failed} 张失败` : ""}</span>
+      </div>
+      ${results.map((item) => `
+        <div class="batch-row">
+          <span class="verdict ${item.error ? "blocked" : "ok"}"></span>
+          <span class="batch-name">${escapeHtml(item.file)}</span>
+          <span class="batch-detail">${item.error
+            ? escapeHtml(item.error)
+            : `${escapeHtml(item.output ?? "")} · ${formatBytes(item.bytes ?? 0)}${item.mapped ? " · 已映射电平" : " · 未做电平对齐"}`}</span>
+        </div>`).join("")}
+    </div>`;
+}
+
+// Serial on purpose: a single 45 MP frame needs about 90 MB for the decoded
+// array plus as much again for the output buffer, so overlapping frames is the
+// quickest way to lose the tab.
+async function runBatch(files: File[], shell: Blob): Promise<void> {
+  let directory: FileSystemDirectoryHandle | null = null;
+  if (typeof window.showDirectoryPicker === "function") {
+    try {
+      directory = await window.showDirectoryPicker({ mode: "readwrite" });
+    } catch (error) {
+      if ((error as DOMException | undefined)?.name === "AbortError") {
+        setStatus("已取消，未处理任何文件");
+        return;
+      }
+      directory = null;
+    }
+  }
+
+  const results: BatchResult[] = [];
+  for (const [index, file] of files.entries()) {
+    const position = `第 ${index + 1}/${files.length} 张`;
+    try {
+      const inspection = await inspectPixelSource(file);
+      const decoded = await decodePixelSource(file, inspection, (message) => setStatus(`${position} ${file.name}：${message}`, true));
+      setStatus(`${position} ${file.name}：正在封装`, true);
+      const applied = await applyDecodedRawShell(decoded, shell);
+      if (directory) {
+        const handle = await directory.getFileHandle(applied.fileName, { create: true });
+        const writable = await handle.createWritable();
+        await writable.write(applied.blob);
+        await writable.close();
+      } else {
+        downloadBlob(applied.blob, applied.fileName);
+      }
+      results.push({
+        file: file.name,
+        output: applied.fileName,
+        bytes: applied.outputBytes,
+        mapped: applied.levelMapping !== null,
+      });
+    } catch (error) {
+      // One bad frame must not end the run.
+      results.push({ file: file.name, error: error instanceof Error ? error.message : String(error) });
+    }
+    renderBatch(results, files.length, directory !== null);
+    refreshIcons();
+  }
+
+  const failed = results.filter((item) => item.error).length;
+  setStatus(failed ? `完成 ${results.length - failed}/${files.length} 张，${failed} 张失败` : `已生成 ${files.length} 张`);
+}
+
 applyButton.addEventListener("click", async () => {
-  if (!sourceFile || !selection || !sourceAnalysis) return;
+  if (!sourceFiles.length || !selection || !sourceAnalysis) return;
   const inspection = sourceAnalysis;
+  const files = sourceFiles;
   applyButton.disabled = true;
+  downloadOutputButton.hidden = true;
   setStatus(`正在套 ${selection.record.model} 壳`, true);
   try {
     const shell = await selectedShellBlob();
-    const decoded = await decodePixelSource(sourceFile, inspection, (message) => setStatus(message, true));
-    setStatus(`正在封装 ${decoded.width}×${decoded.height} CFA`, true);
-    output = await applyDecodedRawShell(decoded, shell);
-    renderOutput(output, decoded.notes ?? []);
-    downloadOutputButton.hidden = false;
-    setStatus(`已生成 ${output.fileName}`);
+    if (files.length > 1) {
+      await runBatch(files, shell);
+    } else {
+      const decoded = await decodePixelSource(files[0], inspection, (message) => setStatus(message, true));
+      setStatus(`正在封装 ${decoded.width}×${decoded.height} CFA`, true);
+      output = await applyDecodedRawShell(decoded, shell);
+      renderOutput(output, decoded.notes ?? []);
+      downloadOutputButton.hidden = false;
+      setStatus(`已生成 ${output.fileName}`);
+    }
   } catch (error) {
     outputReadout.innerHTML = `<div class="error-message"><i data-lucide="alert-triangle"></i><span>${escapeHtml(error instanceof Error ? error.message : error)}</span></div>`;
     setStatus("套壳失败");
@@ -467,10 +563,10 @@ function downloadBlob(blob: Blob, fileName: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
-function bindDropZone(label: HTMLLabelElement, input: HTMLInputElement, handler: (file: File) => Promise<void>): void {
+function bindDropZone(label: HTMLLabelElement, input: HTMLInputElement, handler: (files: File[]) => Promise<void>): void {
   input.addEventListener("change", () => {
-    const file = input.files?.[0];
-    if (file) void handler(file);
+    const files = Array.from(input.files ?? []);
+    if (files.length) void handler(files);
   });
   for (const eventName of ["dragenter", "dragover"]) {
     label.addEventListener(eventName, (event) => {
@@ -485,8 +581,8 @@ function bindDropZone(label: HTMLLabelElement, input: HTMLInputElement, handler:
     });
   }
   label.addEventListener("drop", (event) => {
-    const file = (event as DragEvent).dataTransfer?.files[0];
-    if (file) void handler(file);
+    const files = Array.from((event as DragEvent).dataTransfer?.files ?? []);
+    if (files.length) void handler(files);
   });
 }
 
@@ -509,7 +605,7 @@ window.addEventListener("unhandledrejection", (event) => {
 });
 
 bindDropZone(sourceDrop, sourceInput, handleSource);
-bindDropZone(extractDrop, extractInput, handleExtract);
+bindDropZone(extractDrop, extractInput, (files) => handleExtract(files[0]));
 
 async function bootstrap(): Promise<void> {
   setStatus("正在读取壳目录", true);
