@@ -4,3 +4,4 @@ dist/
 devserver.*.log
 *.local
 codec-build/obj/
+_*.mjs
