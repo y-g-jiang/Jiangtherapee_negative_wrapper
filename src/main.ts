@@ -46,6 +46,7 @@ app.innerHTML = `
       </div>
       <div class="camera-grid" id="cameras"></div>
       <div class="camera-grid" id="cameras-more" hidden style="margin-top:12px"></div>
+      <p class="hint">可以在 Adobe 系列软件中选择颜色配置文件 → Camera Matching，以完全利用目标机色彩</p>
     </section>
 
     <section class="stage">
@@ -217,7 +218,11 @@ function cameraCard(record: ShellRecord, location: "public" | "local"): string {
 
 function renderCameras(): void {
   const featured = new Set(catalog.featured ?? []);
-  const primary = catalog.shells.filter((record) => featured.size === 0 || featured.has(record.id));
+  // The featured list is an order, not just a membership test.
+  const rank = new Map((catalog.featured ?? []).map((id, index) => [id, index]));
+  const primary = catalog.shells
+    .filter((record) => featured.size === 0 || featured.has(record.id))
+    .sort((a, b) => (rank.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.id) ?? Number.MAX_SAFE_INTEGER));
   const rest = catalog.shells.filter((record) => featured.size > 0 && !featured.has(record.id));
 
   cameraGrid.innerHTML = primary.map((record) => cameraCard(record, "public")).join("");

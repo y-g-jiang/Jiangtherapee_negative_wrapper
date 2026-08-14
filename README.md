@@ -20,27 +20,55 @@ pnpm dev -- --port 4173
 套壳、改 IFD、生成文件全在内存中完成，服务器只负责把静态文件发过来。这个程序没有后端
 可以上传照片。
 
-仓库包含 GitHub Pages 工作流。在仓库设置中将 Pages 来源设为 GitHub Actions 后，到 Actions 手动运行 `Deploy GitHub Pages` 即可部署；每次推送 `main` 都会由 `Verify` 工作流验证构建。
-
-包含源码与预构建 `dist` 的完整发布包位于 `releases/Jiangtherapee_negative_wrapper-0.3.0.zip`，
+包含源码与预构建 `dist` 的完整发布包位于 `releases/Jiangtherapee_negative_wrapper-0.5.0.zip`，
 其中的 `codec-build/` 是 wasm 的构建源，随包分发以满足 LibRaw 的 LGPL 要求。
 
 `releases/Jiangtherapee_negative_wrapper-0.1.0.zip` 是本轮正确性修复之前的包，仅作历史保留：
 它的套壳会对 12-bit 壳（例如 PENTAX K-r）产出无法解析的 DNG，不要用它出片。
 
-## 三个目标相机
+## 目标相机
 
-界面首屏是三张目标相机卡片，每张用它**真实的 CFA 排布**作标识：
+界面首屏是目标相机卡片，每张用它**真实的 CFA 排布**作标识：
 
-| 目标 | 尺寸 | CFA | 位深 | 壳 |
-|---|---|---|---|---|
-| Sony ILCE-7M5 | 7030×4684 | RGGB | 16 bit | 223 KB |
-| Panasonic DC-S1RM2 | 8152×5428 | RGGB | 16 bit | 967 KB |
-| Leica Q2 | 8424×5632 | **GBRG** | 16 bit | 178 KB |
+| 目标 | 尺寸 | CFA | 壳 |
+|---|---|---|---|
+| FUJIFILM GFX 100 | 11648×8736（102 MP） | **GBRG** | 198 KB |
+| Hasselblad X1D | 8280×6208 | RGGB | 155 KB |
+| Canon EOS 5D Mark III | 5920×3950 | RGGB | 212 KB |
+| Leica Q2 | 8424×5632 | **GBRG** | 182 KB |
+| Sony ILCE-7M5 | 7030×4684 | RGGB | 228 KB |
 
 其余壳（含 CC0 样本与自制壳）收在「更多壳」里。选定目标与像素源后，套壳前会给出
 一份体检：尺寸、CFA、位深、电平四项各自列出源与壳的实际数值，并说明输出会是什么，
 例如「映射到壳电平会压缩动态范围，约丢 2.0 bit」。
+
+> 在 Adobe 系列软件里把颜色配置文件选为 **Camera Matching**，可以完全利用目标机色彩。
+
+## 跨相机色彩
+
+两台相机的光谱响应不同，同一场景在各自 RAW 空间里的数值也不同。套壳时会按**逐通道
+增益**把源像素搬到目标机的中性点上：
+
+- 从源的 `AsShotNeutral` 迭代反解拍摄色温，在两机各自的 `CM1/CM2` 间插值后算
+  `M = CM_dst · inv(CM_src)`，增益取 `M·n_src / n_src` 并归一化到 G=1（只改平衡、不动曝光）
+- 只改写输出的 `AsShotNeutral`，壳的 `ColorMatrix`、`ForwardMatrix`、profile 表**全部保留**，
+  目标机的配置文件因此照常生效
+- 厂商 RAW（ARW/RW2/CR2…）没有 DNG 色彩标签，改用 LibRaw 依相机型号查 `adobe_coeff`
+  得到的 `cam_xyz` 与 `cam_mul`。该表每台机器只有一个 D65 矩阵，因此再用 Bradford
+  色适应温和地搬向拍摄色温（色温 clamp 在 3000–12000 K，与标定光源差不足 400 K 则不动）
+
+实测（→ Leica Q2 壳，与源相机自身渲染比色度偏差）：
+
+| 源 | 无变换 | 逐通道增益 |
+|---|---|---|
+| Pentax K-r（DNG，双光源标定） | 0.3389 | **0.0540** |
+| Panasonic S5M2（RW2，查表 + 色适应） | 1.0654 | **0.8557** |
+| Sony A7M5（ARW，查表 + 色适应） | 0.7059 | **0.6565** |
+
+**刻意只用对角阵**：它不跨通道，每个位置只用自己那个通道的值，因而不需要邻域插值，
+demosaic 依赖的通道间高频一致性不被破坏——实测假色不升反降（对照的 51.7%）。代价是
+跨通道的色度校正做不到：两机光谱差异越大，剩余偏差越大。完整 3×3 矩阵的方案在
+`src/color-transfer.ts` 里（三种施加策略），实测会带来约 16 倍色度高频，默认不启用。
 
 ## 批量
 
@@ -107,11 +135,11 @@ pnpm smoke:codec -- "C:\path\to\input.raw"
 - 壳保留的元数据若落在 RAW payload 之后，输出会在原 payload 位置留下空洞
   （PENTAX K-r 壳约 11.8 MB，三个主力壳无此问题）。要消除它得重定位全部条目偏移，
   收益不抵风险，暂不做。
-- 壳不含照片内容，但保留全部 EXIF，**包括机身与镜头序列号、拍摄时间**。这些会被
-  每一张套壳输出继承：用 Panasonic 壳出的文件，EXIF 里是 `WJ-PP001340` 与
-  2025-02-01；用 Leica 壳出的是 `5353060` 与 2019-02-26。这是刻意保留的现状——
-  壳要像一台真实相机的文件。若要发布自己的壳，`make-shell.mjs` 会先报告壳里残留了
-  哪些可识别字段（GPS、Artist、Copyright 等），看一眼再决定。
+- 壳不含照片内容，但保留全部 EXIF，**包括机身与镜头序列号、拍摄时间、作者与版权字段**。
+  这些会被每一张套壳输出继承：Leica Q2 壳带机身号 `5353060` 与 2019-02-26，
+  Canon EOS 5D Mark III 壳带 `Artist = Jeff Keller`，Hasselblad X1D 壳带
+  `Copyright = Hasselblad X1D`。这是刻意保留的现状——壳要像一台真实相机的文件。
+  若要发布自己的壳，`make-shell.mjs` 会先报告壳里残留了哪些可识别字段，看一眼再决定。
 - 缩略图用 2×2 binning 生成，只做白平衡与 sRGB 编码，不套用壳的色彩矩阵，因此色彩是
   近似的；它的用途是确认内容与方向，不是校色。
 - 24 MP 解码数组约 48 MB；96 MP 约 192 MB。worker 会在解码后终止，但封装阶段仍需要数组和输出缓冲同时驻留。

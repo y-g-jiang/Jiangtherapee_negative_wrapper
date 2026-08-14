@@ -298,6 +298,17 @@ button {
   border-color: var(--line-strong);
 }
 
+.hint {
+  margin: 12px 0 0;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--cfa-b);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+
 .library-empty {
   padding: 14px;
   border: 1px dashed var(--line-strong);

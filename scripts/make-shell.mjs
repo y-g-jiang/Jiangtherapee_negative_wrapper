@@ -8,7 +8,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { extractDngShell, TiffReader } from "../src/dng.ts";
+import { extractDngShell, inspectDng, TiffReader } from "../src/dng.ts";
 
 const ROOT = path.join(import.meta.dirname, "..");
 const SHELL_DIR = path.join(ROOT, "public", "shells");
@@ -74,6 +74,18 @@ for (const input of inputs) {
   const absolute = path.resolve(input);
   const bytes = fs.readFileSync(absolute);
   const file = new File([bytes], path.basename(absolute));
+  // A shell has to be a single-plane Bayer mosaic: linear (3-plane) DNGs and
+  // lossy-compressed ones cannot receive another camera's CFA array.
+  const probe = new TiffReader(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+  const probeAnalysis = inspectDng(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), path.basename(absolute));
+  const samples = probe.tagUnsigned(probeAnalysis.rawIfd, 277, [1])[0];
+  if (samples !== 1 || !probeAnalysis.cfaPatternHex) {
+    console.log(`${path.basename(absolute)}`);
+    console.log(`  跳过：${probeAnalysis.make} ${probeAnalysis.model} 是 ${samples} 平面` +
+      `${probeAnalysis.cfaPatternHex ? "" : "、无 CFAPattern"}（${probeAnalysis.compressionName}，${probeAnalysis.bitsPerSample} bit），不能作为 Bayer 壳`);
+    continue;
+  }
+
   const extracted = await extractDngShell(file);
   const { manifest, record, blob, analysis } = extracted;
 

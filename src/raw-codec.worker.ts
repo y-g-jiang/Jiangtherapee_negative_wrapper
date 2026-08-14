@@ -8,6 +8,10 @@ interface DecodeRequest {
 interface CodecMetadata {
   camera_make: string;
   camera_model: string;
+  /** XYZ(D65) -> camera, LibRaw's lookup of the Adobe coefficient table. */
+  cam_xyz: number[][];
+  /** Camera white balance multipliers; the reciprocal is AsShotNeutral. */
+  cam_mul: number[];
   sizes: CodecSizes;
   idata: { filters: number; cdesc: string; colors: number };
   cfa: { bayer: boolean; reason?: string; dng_pattern_hex?: string };
@@ -38,8 +42,34 @@ export interface CodecResponse {
   blackLevel2x2?: number[] | null;
   whiteLevel?: number | null;
   librawVersion?: string;
+  cameraColor?: {
+    colorMatrix1: number[] | null;
+    colorMatrix2: number[] | null;
+    illuminant1: number;
+    illuminant2: number;
+    asShotNeutral: number[] | null;
+  } | null;
   notes?: string[];
   error?: string;
+}
+
+// A vendor RAW carries no DNG colour tags, but LibRaw has already matched the
+// camera model against its coefficient table, so the calibration is available
+// all the same: cam_xyz is the D65 matrix and cam_mul's reciprocal is the shot
+// neutral. Only one illuminant is known, so both slots are given D65.
+function cameraColorFrom(meta: CodecMetadata) {
+  const rows = meta.cam_xyz;
+  const usable = Array.isArray(rows) && rows.length >= 3
+    && rows.slice(0, 3).some((row) => row.some((value) => value !== 0));
+  const matrix = usable ? [...rows[0], ...rows[1], ...rows[2]] : null;
+
+  const mul = meta.cam_mul;
+  const neutral = Array.isArray(mul) && mul.length >= 3 && mul[0] > 0 && mul[1] > 0 && mul[2] > 0
+    ? [mul[1] / mul[0], 1, mul[1] / mul[2]]
+    : null;
+
+  if (!matrix && !neutral) return null;
+  return { colorMatrix1: null, colorMatrix2: matrix, illuminant1: 21, illuminant2: 21, asShotNeutral: neutral };
 }
 
 interface WorkerScope {
@@ -111,6 +141,7 @@ workerScope.onmessage = async (event: MessageEvent<DecodeRequest>) => {
       blackLevel2x2: black,
       whiteLevel: meta.levels.effective_white || meta.levels.maximum || null,
       librawVersion: module.librawVersion(),
+      cameraColor: cameraColorFrom(meta),
       notes,
     }, { transfer: [dataBuffer] });
   } catch (error) {

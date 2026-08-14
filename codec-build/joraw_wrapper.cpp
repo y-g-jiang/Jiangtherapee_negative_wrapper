@@ -117,6 +117,22 @@ class RawCodec {
     sizes.set("flip", s.flip);
     meta.set("sizes", sizes);
 
+    // XYZ(D65) -> camera native, same direction as a DNG ColorMatrix. Needed to
+    // transfer pixels from one camera's spectral response to another's; without
+    // it a vendor RAW has no source matrix to invert.
+    {
+      const libraw_colordata_t &c = processor_.imgdata.color;
+      val camXyz = val::array();
+      for (int row = 0; row < 4; row += 1) {
+        val line = val::array();
+        for (int col = 0; col < 3; col += 1) line.set(col, c.cam_xyz[row][col]);
+        camXyz.set(row, line);
+      }
+      meta.set("cam_xyz", camXyz);
+      meta.set("cam_mul", makeArray(c.cam_mul, 4));
+      meta.set("pre_mul", makeArray(c.pre_mul, 4));
+    }
+
     val idata = val::object();
     idata.set("filters", id.filters);
     idata.set("cdesc", std::string(id.cdesc));
@@ -145,6 +161,48 @@ class RawCodec {
   }
 
   val getBlackLevels() { return levelsObject(); }
+
+#ifdef JORAW_WITH_RENDER
+  // Demosaics and renders to RGB. Built only into the研究 binary: the wrapper
+  // that ships never calls dcraw_process(), and linking it in would drag the
+  // whole postprocessing path into the wasm for no reason. Used to judge what a
+  // real demosaic does with pixels that have been colour-transformed in the
+  // mosaic domain.
+  val renderRGB(int quality, int outputBps) {
+    ensureUnpacked();
+    auto &params = processor_.imgdata.params;
+    params.user_qual = quality;   // 0 linear, 1 VNG, 2 PPG, 3 AHD, 11 DHT, 12 AAHD
+    params.output_bps = outputBps;
+    params.output_color = 1;      // sRGB
+    params.no_auto_bright = 1;
+    params.use_camera_wb = 1;
+    params.use_auto_wb = 0;
+    params.gamm[0] = 1.0;         // linear out; tone curves would hide artefacts
+    params.gamm[1] = 1.0;
+
+    const int ret = processor_.dcraw_process();
+    if (ret != LIBRAW_SUCCESS) {
+      throw std::runtime_error("dcraw_process failed: " + std::string(libraw_strerror(ret)));
+    }
+    int error = 0;
+    libraw_processed_image_t *image = processor_.dcraw_make_mem_image(&error);
+    if (!image) throw std::runtime_error("dcraw_make_mem_image failed");
+
+    val result = val::object();
+    result.set("width", image->width);
+    result.set("height", image->height);
+    result.set("colors", image->colors);
+    result.set("bits", image->bits);
+    if (image->bits == 16) {
+      const size_t count = image->data_size / 2;
+      result.set("data", val(emscripten::typed_memory_view(count, reinterpret_cast<const uint16_t *>(image->data))).call<val>("slice"));
+    } else {
+      result.set("data", val(emscripten::typed_memory_view(static_cast<size_t>(image->data_size), image->data)).call<val>("slice"));
+    }
+    LibRaw::dcraw_clear_mem(image);
+    return result;
+  }
+#endif
 
  private:
   val cfaObject() {
@@ -242,5 +300,8 @@ EMSCRIPTEN_BINDINGS(joraw) {
       .function("open", &RawCodec::open)
       .function("metadata", &RawCodec::metadata)
       .function("getRawImage", &RawCodec::getRawImage)
+#ifdef JORAW_WITH_RENDER
+      .function("renderRGB", &RawCodec::renderRGB)
+#endif
       .function("getBlackLevels", &RawCodec::getBlackLevels);
 }

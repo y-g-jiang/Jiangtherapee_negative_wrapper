@@ -1,3 +1,4 @@
+import type { CameraColor, Matrix3, Vector3 } from "./color.ts";
 import {
   decodeBlackLevel,
   decodeUncompressedDngSource,
@@ -38,6 +39,13 @@ interface WorkerResponse {
   blackLevel2x2?: number[] | null;
   whiteLevel?: number | null;
   librawVersion?: string;
+  cameraColor?: {
+    colorMatrix1: number[] | null;
+    colorMatrix2: number[] | null;
+    illuminant1: number;
+    illuminant2: number;
+    asShotNeutral: number[] | null;
+  } | null;
   notes?: string[];
   error?: string;
 }
@@ -152,9 +160,22 @@ export async function decodePixelSource(
     cfaPatternHex: result.cfaPatternHex ?? inspection.cfaPatternHex,
     blackLevel2x2: normaliseLevels(result.blackLevel2x2),
     whiteLevel: result.whiteLevel ?? null,
+    cameraColor: normaliseCameraColor(result.cameraColor),
     notes: result.notes,
     data,
   };
+}
+
+function normaliseCameraColor(value: WorkerResponse["cameraColor"]): CameraColor | null {
+  if (!value) return null;
+  const matrix = (input: number[] | null) => (input && input.length === 9 ? (input as unknown as Matrix3) : null);
+  const neutral = value.asShotNeutral && value.asShotNeutral.length === 3 && value.asShotNeutral.every((v) => v > 0)
+    ? (value.asShotNeutral as unknown as Vector3)
+    : null;
+  const colorMatrix1 = matrix(value.colorMatrix1);
+  const colorMatrix2 = matrix(value.colorMatrix2);
+  if (!colorMatrix1 && !colorMatrix2 && !neutral) return null;
+  return { colorMatrix1, colorMatrix2, illuminant1: value.illuminant1, illuminant2: value.illuminant2, asShotNeutral: neutral };
 }
 
 function normaliseLevels(values: number[] | null | undefined): [number, number, number, number] | null {

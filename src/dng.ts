@@ -1,3 +1,4 @@
+import { computeTransfer, diagonalGain, gainedNeutral, type CameraColor, type Matrix3, type Vector3 } from "./color.ts";
 import { generateThumbnail, thumbnailSize, type Thumbnail } from "./preview.ts";
 
 const TYPE_SIZES: Record<number, number> = {
@@ -151,6 +152,7 @@ export interface DngAnalysis {
   previewPayloadBytes: number;
   /** Bytes the TIFF structure points at; what a shell keeps. */
   referencedRanges: ByteRange[];
+  cameraColor: CameraColor;
   reader: TiffReader;
   rawIfd: TiffIfd;
 }
@@ -172,6 +174,8 @@ export interface AppliedDng {
   targetModel: string;
   /** The thumbnail written into the output, also usable for on-screen preview. */
   thumbnail: { width: number; height: number; rgb: Uint8Array };
+  /** What happened to the colour calibration. */
+  colorNotes: string[];
   levelMapping: {
     sourceBlack: number[];
     sourceWhite: number;
@@ -198,6 +202,8 @@ export interface DecodedPixelSource {
   // cblack order, which cannot be mapped to positions without `filters`.
   blackLevel2x2: [number, number, number, number] | null;
   whiteLevel: number | null;
+  /** Needed to move these pixels into another camera's native space. */
+  cameraColor?: CameraColor | null;
   notes?: string[];
   data: Uint16Array;
 }
@@ -325,6 +331,24 @@ export class TiffReader {
   // BlackLevel (50714) is SHORT, LONG or RATIONAL depending on the vendor: the
   // DJI shells store rationals, the PENTAX shell stores shorts. Rationals are
   // kept as flat numerator/denominator pairs, matching the published shells.
+  // ColorMatrix/ForwardMatrix are SRATIONAL; AsShotNeutral is RATIONAL.
+  rationalValues(entry: TiffEntry, signed: boolean): number[] | null {
+    if (entry.type !== (signed ? 10 : 5)) return null;
+    const offset = this.entryDataOffset(entry);
+    if (offset + entry.count * 8 > this.bytes.length) return null;
+    const values: number[] = [];
+    for (let index = 0; index < entry.count; index += 1) {
+      const numerator = signed
+        ? this.view.getInt32(offset + index * 8, this.littleEndian)
+        : this.view.getUint32(offset + index * 8, this.littleEndian);
+      const denominator = signed
+        ? this.view.getInt32(offset + index * 8 + 4, this.littleEndian)
+        : this.view.getUint32(offset + index * 8 + 4, this.littleEndian);
+      values.push(denominator ? numerator / denominator : 0);
+    }
+    return values;
+  }
+
   levelValues(entry: TiffEntry): number[] {
     if (entry.type !== 5) return this.unsignedValues(entry);
     const offset = this.entryDataOffset(entry);
@@ -473,6 +497,30 @@ function rangesFor(reader: TiffReader, ifd: TiffIfd): { mode: "strips" | "tiles"
 // no pixels at all: the previews would otherwise travel with the shell (i.e.
 // publish the photo it was made from) and end up as the thumbnail of a file
 // whose pixels came from an entirely different camera.
+// The calibration a DNG carries for its own sensor: two matrices bracketing a
+// pair of illuminants, plus the neutral point of the shot.
+export function readCameraColor(reader: TiffReader, ifd: TiffIfd): CameraColor {
+  const matrix = (tag: number): Matrix3 | null => {
+    const entry = reader.tag(ifd, tag);
+    if (!entry || entry.count !== 9) return null;
+    const values = reader.rationalValues(entry, true);
+    return values ? (values as Matrix3) : null;
+  };
+  const neutral = (): Vector3 | null => {
+    const entry = reader.tag(ifd, 50728);
+    if (!entry || entry.count !== 3) return null;
+    const values = reader.rationalValues(entry, false);
+    return values && values.every((value) => value > 0) ? (values as Vector3) : null;
+  };
+  return {
+    colorMatrix1: matrix(50721),
+    colorMatrix2: matrix(50722),
+    illuminant1: reader.tagUnsigned(ifd, 50778, [21])[0],
+    illuminant2: reader.tagUnsigned(ifd, 50779, [21])[0],
+    asShotNeutral: neutral(),
+  };
+}
+
 function allImagePayloadRanges(reader: TiffReader, ifds: TiffIfd[]): ByteRange[] {
   const ranges: ByteRange[] = [];
   for (const ifd of ifds) {
@@ -569,6 +617,7 @@ export function inspectDng(buffer: ArrayBuffer, fileName = "local.dng"): DngAnal
     allImageRanges,
     previewPayloadBytes: allImageBytes - rawPayloadBytes,
     referencedRanges: mergeRanges(referencedRanges(reader, ifds), buffer.byteLength),
+    cameraColor: readCameraColor(reader, root),
     reader,
     rawIfd,
   };
@@ -780,6 +829,7 @@ function encodeRawBytes(
   width: number,
   byteOrder: "little" | "big",
   mapping: LevelMapping | null,
+  gain: [number, number, number, number] | null,
 ): Uint8Array {
   const bytes = new Uint8Array(data.length * 2);
   const little = byteOrder === "little";
@@ -787,6 +837,7 @@ function encodeRawBytes(
   const highOffset = little ? 1 : 0;
 
   if (!mapping) {
+    if (gain) throw new Error("施加通道增益需要已知的黑白电平");
     for (let index = 0; index < data.length; index += 1) {
       const value = data[index];
       bytes[index * 2 + lowOffset] = value & 0xff;
@@ -808,7 +859,10 @@ function encodeRawBytes(
     const rowCell = (y & 1) * 2;
     for (let x = 0; x < width; x += 1, index += 1) {
       const cell = rowCell + (x & 1);
-      const scaled = Math.round((data[index] - mapping.sourceBlack[cell]) * scale[cell] + mapping.shellBlack[cell]);
+      // Gain acts on the black-subtracted linear value, before it is placed in
+      // the shell's level range.
+      const linear = (data[index] - mapping.sourceBlack[cell]) * (gain ? gain[cell] : 1);
+      const scaled = Math.round(linear * scale[cell] + mapping.shellBlack[cell]);
       const value = scaled < 0 ? 0 : scaled > 65535 ? 65535 : scaled;
       bytes[index * 2 + lowOffset] = value & 0xff;
       bytes[index * 2 + highOffset] = value >>> 8;
@@ -838,6 +892,7 @@ export async function decodeUncompressedDngSource(file: File): Promise<DecodedPi
     cfaPatternHex: analysis.cfaPatternHex,
     blackLevel2x2: decodeBlackLevel(analysis.blackLevel, analysis.blackLevelRepeatDim, analysis.blackLevelType),
     whiteLevel: decodeWhiteLevel(analysis.whiteLevel),
+    cameraColor: analysis.cameraColor,
     data,
   };
 }
@@ -888,6 +943,77 @@ function rewriteRawStorage(reader: TiffReader, rawIfd: TiffIfd, stripOffset: num
   reader.rewriteIfd(rawIfd, entries);
 }
 
+const RATIONAL_DENOMINATOR = 1000000;
+
+function writeRationalEntry(
+  reader: TiffReader,
+  ifd: TiffIfd,
+  tag: number,
+  values: number[],
+  signed: boolean,
+): boolean {
+  const entry = reader.tag(ifd, tag);
+  if (!entry || entry.count !== values.length) return false;
+  if (entry.type !== (signed ? 10 : 5)) return false;
+  const offset = reader.entryDataOffset(entry);
+  if (offset + values.length * 8 > reader.bytes.length) return false;
+  for (let index = 0; index < values.length; index += 1) {
+    const numerator = Math.round(values[index] * RATIONAL_DENOMINATOR);
+    if (signed) reader.view.setInt32(offset + index * 8, numerator, reader.littleEndian);
+    else reader.view.setUint32(offset + index * 8, Math.max(0, numerator), reader.littleEndian);
+    reader.view.setUint32(offset + index * 8 + 4, RATIONAL_DENOMINATOR, reader.littleEndian);
+  }
+  return true;
+}
+
+export interface ColorTransfer {
+  gain: Vector3;
+  neutral: Vector3;
+  kelvin: number;
+}
+
+// Moves the source pixels onto the target's neutral with a per-channel gain.
+// The shell keeps every one of its own colour tags — ColorMatrix, ForwardMatrix
+// and the profile tables — so the target camera's profile applies to the result
+// exactly as it would to its own files.
+function planColorTransfer(source: CameraColor, target: CameraColor): ColorTransfer | null {
+  if (!source.asShotNeutral) return null;
+  const transfer = computeTransfer(source, target);
+  if (!transfer) return null;
+  const gain = diagonalGain(transfer.matrix, source.asShotNeutral);
+  if (!gain) return null;
+  return { gain, neutral: gainedNeutral(source.asShotNeutral, gain), kelvin: transfer.kelvin };
+}
+
+// Maps a per-channel gain onto the four positions of the CFA cell, so the
+// encoder never has to know anything about colour.
+function cfaChannelGain(cfaPatternHex: string | null, gain: Vector3): [number, number, number, number] | null {
+  if (!cfaPatternHex || cfaPatternHex.length !== 8) return null;
+  const out: number[] = [];
+  for (let index = 0; index < 4; index += 1) {
+    const channel = Number.parseInt(cfaPatternHex.slice(index * 2, index * 2 + 2), 16);
+    if (!Number.isFinite(channel) || channel > 2) return null;
+    out.push(gain[channel]);
+  }
+  return [out[0], out[1], out[2], out[3]];
+}
+
+// The shell's own calibration, read from the sparse payload laid back out at
+// its original offsets.
+function readShellCameraColor(payload: Uint8Array, manifest: ShellManifest): CameraColor | null {
+  try {
+    const full = new Uint8Array(manifest.originalSize);
+    for (const range of manifest.keptRanges) {
+      if (range.offset + range.length > full.length) continue;
+      full.set(payload.subarray(range.blobOffset, range.blobOffset + range.length), range.offset);
+    }
+    const reader = new TiffReader(full.buffer as ArrayBuffer);
+    return readCameraColor(reader, reader.readIfd(reader.firstIfdOffset));
+  } catch {
+    return null;
+  }
+}
+
 function readAsShotNeutral(reader: TiffReader): [number, number, number] | null {
   const root = reader.readIfd(reader.firstIfdOffset);
   const entry = reader.tag(root, 50728);
@@ -914,6 +1040,7 @@ function relocateRootIfd(
   rawIfdOffset: number,
   thumbnail: Thumbnail | null,
   thumbnailOffset: number,
+  dropTags: number[] = [],
 ): void {
   const root = reader.readIfd(reader.firstIfdOffset);
   assertRange(root.offset !== rawIfdOffset, "壳的 IFD0 就是主 RAW IFD，暂不支持这种结构");
@@ -921,6 +1048,7 @@ function relocateRootIfd(
   const removed = new Set([
     330,                      // rebuilt to point at the RAW IFD alone
     50781, 50972, 51111,      // digests invalidated by new pixels
+    ...dropTags,
   ]);
   if (thumbnail) {
     // Geometry and storage of the thumbnail itself, plus the YCbCr tags that a
@@ -973,7 +1101,18 @@ export async function applyDecodedRawShell(source: DecodedPixelSource, shellBlob
   const mapping: LevelMapping | null = source.blackLevel2x2 && source.whiteLevel && shellBlack && shellWhite
     ? { sourceBlack: source.blackLevel2x2, sourceWhite: source.whiteLevel, shellBlack, shellWhite }
     : null;
-  const raw = encodeRawBytes(source.data, source.width, manifest.byteOrder, mapping);
+
+  // Per-channel gain carrying the source's neutral onto the target's. Folded
+  // into the same pass as the level mapping, and diagonal by construction so no
+  // neighbour is ever consulted.
+  const shellColor = readShellCameraColor(payload, manifest);
+  const colorTransfer = source.cameraColor && shellColor
+    ? planColorTransfer(source.cameraColor, shellColor)
+    : null;
+  const channelGain = colorTransfer
+    ? cfaChannelGain(source.cfaPatternHex, colorTransfer.gain)
+    : null;
+  const raw = encodeRawBytes(source.data, source.width, manifest.byteOrder, mapping, channelGain);
 
   // Kept bytes must stay at their original offsets — IFD entries point at them
   // absolutely — so the output only has to reach the end of the last kept byte.
@@ -1015,6 +1154,24 @@ export async function applyDecodedRawShell(source: DecodedPixelSource, shellBlob
 
   patchGeometry(reader, rawIfd, source);
   rewriteRawStorage(reader, rawIfd, stripOffset, source, raw.length);
+
+  const colorNotes: string[] = [];
+  if (colorTransfer) {
+    // Only the neutral point moves; the shell's ColorMatrix, ForwardMatrix and
+    // profile tables stay exactly as they were.
+    const written = writeRationalEntry(reader, reader.readIfd(reader.firstIfdOffset), 50728,
+      Array.from(colorTransfer.neutral), false);
+    colorNotes.push(`按 ${colorTransfer.kelvin.toFixed(0)} K 施加逐通道增益 ` +
+      `${colorTransfer.gain.map((value) => value.toFixed(4)).join(" / ")}，未跨通道混合`);
+    colorNotes.push(written
+      ? `AsShotNeutral 改为 ${colorTransfer.neutral.map((value) => value.toFixed(4)).join(" / ")}，壳的 ColorMatrix 与 profile 表原样保留`
+      : "壳的 AsShotNeutral 无法改写，白平衡可能偏移");
+  } else if (!source.cameraColor) {
+    colorNotes.push("源没有色彩标定，未做通道增益；颜色会按壳相机的光谱响应解释");
+  } else {
+    colorNotes.push("壳缺少可用的 ColorMatrix，未做通道增益");
+  }
+
   relocateRootIfd(reader, rootOffset, manifest.raw.ifdOffset, thumbnail, thumbnailOffset);
 
   const outputAnalysis = inspectDng(output.buffer, "output.dng");
@@ -1031,6 +1188,7 @@ export async function applyDecodedRawShell(source: DecodedPixelSource, shellBlob
     outputBytes: output.length,
     targetModel: target,
     thumbnail: { width: thumbnail.width, height: thumbnail.height, rgb: thumbnail.rgb },
+    colorNotes,
     levelMapping: mapping
       ? { sourceBlack: mapping.sourceBlack, sourceWhite: mapping.sourceWhite, shellBlack: mapping.shellBlack, shellWhite: mapping.shellWhite }
       : null,

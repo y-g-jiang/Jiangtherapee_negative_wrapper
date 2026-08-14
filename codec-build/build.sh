@@ -81,6 +81,7 @@ em++ \
   -sINITIAL_MEMORY=64MB \
   -sENVIRONMENT=web,worker,node \
   -sEXPORT_NAME=createJoRaw \
+  ${EXTRA_FLAGS:-} \
   "$WRAPPER_W" \
   "$OBJ_W\\libraw.a" \
   -o "$OUT_W\\joraw.js"
