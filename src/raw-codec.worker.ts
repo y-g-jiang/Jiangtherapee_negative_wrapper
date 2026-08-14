@@ -1,4 +1,4 @@
-import { cropInPlace, planCrop, type CodecSizes } from "./raw-crop";
+import { cropInPlace, planCrop, type CodecSizes } from "./raw-crop.ts";
 
 interface DecodeRequest {
   id: number;

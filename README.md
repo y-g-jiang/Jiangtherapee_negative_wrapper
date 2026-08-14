@@ -13,18 +13,39 @@ pnpm dev -- --port 4173
 
 仓库包含 GitHub Pages 工作流。在仓库设置中将 Pages 来源设为 GitHub Actions 后，到 Actions 手动运行 `Deploy GitHub Pages` 即可部署；每次推送 `main` 都会由 `Verify` 工作流验证构建。
 
-包含源码与预构建 `dist` 的完整发布包位于 `releases/Jiangtherapee_negative_wrapper-0.2.0.zip`，
+包含源码与预构建 `dist` 的完整发布包位于 `releases/Jiangtherapee_negative_wrapper-0.3.0.zip`，
 其中的 `codec-build/` 是 wasm 的构建源，随包分发以满足 LibRaw 的 LGPL 要求。
 
 `releases/Jiangtherapee_negative_wrapper-0.1.0.zip` 是本轮正确性修复之前的包，仅作历史保留：
 它的套壳会对 12-bit 壳（例如 PENTAX K-r）产出无法解析的 DNG，不要用它出片。
 
+## 三个目标相机
+
+界面首屏是三张目标相机卡片，每张用它**真实的 CFA 排布**作标识：
+
+| 目标 | 尺寸 | CFA | 位深 | 壳 |
+|---|---|---|---|---|
+| Sony ILCE-7M5 | 7030×4684 | RGGB | 16 bit | 223 KB |
+| Panasonic DC-S1RM2 | 8152×5428 | RGGB | 16 bit | 967 KB |
+| Leica Q2 | 8424×5632 | **GBRG** | 16 bit | 178 KB |
+
+其余壳（含 CC0 样本与自制壳）收在「更多壳」里。选定目标与像素源后，套壳前会给出
+一份体检：尺寸、CFA、位深、电平四项各自列出源与壳的实际数值，并说明输出会是什么，
+例如「映射到壳电平会压缩动态范围，约丢 2.0 bit」。
+
 ## 当前能力
 
-- 读取 classic TIFF DNG 和 SubIFD 树。
-- 从主 CFA/LinearRaw IFD 删除 strip/tile payload，导出 `DNGSHL1`，同时记录壳的
-  BlackLevel（SHORT/LONG/RATIONAL 三种类型）、BlackLevelRepeatDim 与 WhiteLevel。
-- 将本地壳包保存到 IndexedDB，或使用公开 CC0 壳库。
+- 读取 classic TIFF DNG 和 SubIFD 树（含 Exif / GPS / Interop 子 IFD）。
+- 脱壳删除**全部图像 payload**：主 RAW 与所有预览。壳只保留被 TIFF 结构引用的字节，
+  因此不含任何照片内容，tiled DNG 的 tile 间隙填充也不会被带走——否则输出文件会被
+  钉在原始尺寸上（实测 Leica Q2 壳的输出因此从 76 MB 降到 25 MB）。
+- 记录壳的 BlackLevel（SHORT/LONG/RATIONAL 三种类型）、BlackLevelRepeatDim、
+  WhiteLevel 与 BitsPerSample。
+- 套壳时**从写入的像素现算一张新缩略图**（2×2 binning + 壳的 AsShotNeutral 白平衡 +
+  sRGB 编码）并写入 IFD0，SubIFDs 收敛到唯一的 RAW IFD。这样文件里的缩略图反映的是
+  实际像素，而不是壳那张照片。
+- 将本地壳包保存到 IndexedDB，或使用公开 CC0 壳库。本地壳库不可用（隐私窗口、存储被
+  拦截）时不影响公开壳。
 - 首屏只读取 `catalog.json`；公开 `.dngshell` 由用户在界面选择，并在下载或生成时懒加载到浏览器内存缓存。
 - 未压缩 16-bit strip DNG 直接读取，不经过 codec。
 - 压缩 RAW 通过独立 worker 中的 LibRaw WASM 执行 `unpack()`，直接取得未去马赛克 `uint16` CFA 数组。
@@ -43,6 +64,7 @@ pnpm dev -- --port 4173
 
 ```powershell
 node --experimental-strip-types scripts/verify-shell.mjs
+node --experimental-strip-types scripts/make-shell.mjs "C:\path\to\shell-source.dng"
 node --experimental-strip-types scripts/verify-roundtrip.mjs "C:\path\to\input.ARW"
 pnpm smoke:codec -- "C:\path\to\input.raw"
 ```
@@ -52,6 +74,8 @@ pnpm smoke:codec -- "C:\path\to\input.raw"
 - `verify-roundtrip.mjs` 走完整链路：解码真实 RAW → 套壳 → 把产出的 DNG 交回
   **LibRaw** 解析，逐像素比对电平映射结果。用 LibRaw 而不是本项目自己的读取器做基准，
   是为了避免用写入方自己的读取器验证写入方。
+- `make-shell.mjs` 把一张 DNG 脱成壳、写进 `public/shells/` 并登记到 `catalog.json`，
+  同时报告壳里还留着哪些可识别元数据。
 - `smoke:codec` 载入与浏览器相同的 `joraw.js/.wasm`，打印 raw/可见区尺寸、margin、
   CFA 与电平。
 
@@ -62,8 +86,13 @@ pnpm smoke:codec -- "C:\path\to\input.raw"
 - Classic TIFF 壳要求恰好一个主 RAW IFD；暂不支持 BigTIFF。
 - 源动态范围大于壳时，电平映射会丢精度（例如 15871 级映射到 K-r 壳的 3966 级约丢 2 bit）；
   反方向无损。这是选定的语义：壳的标签一个字节不动。
-- 壳的 RAW payload 若不在文件尾部，输出会在原 payload 位置留下等长空洞
-  （PENTAX K-r 壳约 11.8 MB）。不影响正确性，仅浪费体积。
+- 壳保留的元数据若落在 RAW payload 之后，输出会在原 payload 位置留下空洞
+  （PENTAX K-r 壳约 11.8 MB，三个主力壳无此问题）。要消除它得重定位全部条目偏移，
+  收益不抵风险，暂不做。
+- 壳不含照片内容，但保留全部 EXIF。`make-shell.mjs` 会报告壳里残留的可识别元数据
+  （GPS、Artist、Copyright 等），发布壳前请看一眼。
+- 缩略图用 2×2 binning 生成，只做白平衡与 sRGB 编码，不套用壳的色彩矩阵，因此色彩是
+  近似的；它的用途是确认内容与方向，不是校色。
 - 24 MP 解码数组约 48 MB；96 MP 约 192 MB。worker 会在解码后终止，但封装阶段仍需要数组和输出缓冲同时驻留。
 - codec 的来源、哈希、构建方式与许可见 `public/codecs/NOTICE.txt`。
 

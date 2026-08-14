@@ -206,6 +206,21 @@ async function verifyShell(shellFile, { width, height, cfaPatternHex }) {
   check("re-extract blackLevel", asArray(reExtracted.manifest.raw.blackLevel), asArray(shellManifest.raw.blackLevel));
   check("re-extract whiteLevel", asArray(reExtracted.manifest.raw.whiteLevel), asArray(shellManifest.raw.whiteLevel));
 
+  // The shell's previews must be gone: unreachable and unreferenced. What is
+  // left is one IFD0 holding a freshly rendered RGB thumbnail, plus the RAW.
+  const root = tiff.ifds[0];
+  check("reachable IFD count", tiff.ifds.length, 2);
+  check("SubIFDs reduced to the RAW", root.tags.get(330)?.count, 1);
+  check("IFD0 is uncompressed RGB", [root.tags.get(262)?.values[0], root.tags.get(259)?.values[0]], [2, 1]);
+  check("IFD0 samples/bits", [root.tags.get(277)?.values[0], root.tags.get(258)?.values], [3, [8, 8, 8]]);
+  const thumbWidth = root.tags.get(256).values[0];
+  const thumbHeight = root.tags.get(257).values[0];
+  check("thumbnail byte count", root.tags.get(279).values[0], thumbWidth * thumbHeight * 3);
+  check("thumbnail is 2x2-binned source", [thumbWidth, thumbHeight], [width >> 1, height >> 1]);
+  const thumbOffset = root.tags.get(273).values[0];
+  const thumbBytes = out.subarray(thumbOffset, thumbOffset + thumbWidth * thumbHeight * 3);
+  check("thumbnail is not blank", thumbBytes.some((value) => value !== 0 && value !== 255), true);
+
   const samples = readStripSamples(out, tiff, ifd);
   check("sample count", samples.length, source.data.length);
   let firstBad = -1;

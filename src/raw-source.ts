@@ -1,9 +1,11 @@
 import {
+  decodeBlackLevel,
   decodeUncompressedDngSource,
+  decodeWhiteLevel,
   inspectDng,
   type DecodedPixelSource,
   type DngAnalysis,
-} from "./dng";
+} from "./dng.ts";
 
 export interface PixelSourceInspection {
   fileName: string;
@@ -18,6 +20,10 @@ export interface PixelSourceInspection {
   sourceFormat: string;
   decoder: "direct" | "libraw-wasm";
   cfaPatternHex: string | null;
+  // Available straight from a DNG container; for vendor RAW the decoder has to
+  // run first, so the check-up reports these as pending rather than guessing.
+  blackLevel2x2: [number, number, number, number] | null;
+  whiteLevel: number | null;
 }
 
 interface WorkerResponse {
@@ -59,6 +65,8 @@ function fromContainer(file: File, analysis: DngAnalysis): PixelSourceInspection
     sourceFormat: `${extension(file.name)} / ${analysis.compressionName}`,
     decoder: direct ? "direct" : "libraw-wasm",
     cfaPatternHex: analysis.cfaPatternHex,
+    blackLevel2x2: decodeBlackLevel(analysis.blackLevel, analysis.blackLevelRepeatDim, analysis.blackLevelType),
+    whiteLevel: decodeWhiteLevel(analysis.whiteLevel),
   };
 }
 
@@ -81,6 +89,8 @@ export async function inspectPixelSource(file: File): Promise<PixelSourceInspect
       sourceFormat: `${extension(file.name)} / COMPRESSED`,
       decoder: "libraw-wasm",
       cfaPatternHex: null,
+      blackLevel2x2: null,
+      whiteLevel: null,
     };
   }
 }

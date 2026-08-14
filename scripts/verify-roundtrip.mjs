@@ -111,8 +111,9 @@ if (!inputs.length) {
   console.error("usage: node --experimental-strip-types scripts/verify-roundtrip.mjs <raw>...");
   process.exit(2);
 }
+const catalog = JSON.parse(fs.readFileSync(path.join(ROOT, "public", "catalog.json"), "utf8"));
 for (const input of inputs) {
-  for (const shell of ["PENTAX_K-r_IMGP4425.dngshell", "DJI_FC6310_DJI_0220.dngshell"]) {
+  for (const shell of catalog.shells.map((entry) => entry.file)) {
     await roundTrip(input, shell);
   }
 }

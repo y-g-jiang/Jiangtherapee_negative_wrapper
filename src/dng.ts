@@ -1,3 +1,5 @@
+import { generateThumbnail, thumbnailSize, type Thumbnail } from "./preview.ts";
+
 const TYPE_SIZES: Record<number, number> = {
   1: 1,
   2: 1,
@@ -41,6 +43,8 @@ export interface ShellRecord {
   shellRatio: number;
   width: number;
   height: number;
+  /** The shell's own BitsPerSample. Output is always rewritten to 16. */
+  bitsPerSample?: number;
   compression: number;
   compressionName: string;
   storage: string;
@@ -58,6 +62,8 @@ export interface ShellCatalog {
   format: string;
   shellCount: number;
   shells: ShellRecord[];
+  /** Shell ids shown up front; everything else sits behind "更多壳". */
+  featured?: string[];
 }
 
 interface ShellManifest {
@@ -95,6 +101,9 @@ interface ShellManifest {
   keptRanges: Required<ByteRange>[];
   shellPayloadBytes: number;
   removedRawBytes: number;
+  /** Preview payloads stripped alongside the RAW. Absent in pre-0.3 shells,
+   *  which still carry the previews of the photo they were made from. */
+  removedPreviewBytes?: number;
 }
 
 interface TiffEntry {
@@ -137,6 +146,11 @@ export interface DngAnalysis {
   blackLevelRepeatDim: number[];
   whiteLevel: number[];
   rawRanges: ByteRange[];
+  /** Main RAW plus every preview payload; what a shell strips out. */
+  allImageRanges: ByteRange[];
+  previewPayloadBytes: number;
+  /** Bytes the TIFF structure points at; what a shell keeps. */
+  referencedRanges: ByteRange[];
   reader: TiffReader;
   rawIfd: TiffIfd;
 }
@@ -156,6 +170,8 @@ export interface AppliedDng {
   height: number;
   outputBytes: number;
   targetModel: string;
+  /** The thumbnail written into the output, also usable for on-screen preview. */
+  thumbnail: { width: number; height: number; rgb: Uint8Array };
   levelMapping: {
     sourceBlack: number[];
     sourceWhite: number;
@@ -347,7 +363,9 @@ export class TiffReader {
       const ifd = this.readIfd(offset);
       result.push(ifd);
       if (ifd.nextOffset) queue.push(ifd.nextOffset);
-      for (const pointerTag of [330]) {
+      // 330 SubIFDs, 34665 Exif, 34853 GPS, 40965 Interoperability. The last
+      // three carry no pixels but their entries own data that a shell must keep.
+      for (const pointerTag of [330, 34665, 34853, 40965]) {
         const pointer = this.tag(ifd, pointerTag);
         if (pointer) queue.push(...this.unsignedValues(pointer));
       }
@@ -377,21 +395,39 @@ export class TiffReader {
     }
   }
 
-  rewriteIfd(ifd: TiffIfd, entries: Uint8Array[]): void {
-    assertRange(entries.length <= ifd.entries.length, "重写后的 IFD 无法放入原空间");
-    this.setU16(ifd.offset, entries.length);
-    let cursor = ifd.offset + 2;
-    for (const entry of entries.sort((a, b) => {
+  private sortedByTag(entries: Uint8Array[]): Uint8Array[] {
+    return [...entries].sort((a, b) => {
       const av = new DataView(a.buffer, a.byteOffset, a.byteLength).getUint16(0, this.littleEndian);
       const bv = new DataView(b.buffer, b.byteOffset, b.byteLength).getUint16(0, this.littleEndian);
       return av - bv;
-    })) {
+    });
+  }
+
+  rewriteIfd(ifd: TiffIfd, entries: Uint8Array[], nextOffset = ifd.nextOffset): void {
+    assertRange(entries.length <= ifd.entries.length, "重写后的 IFD 无法放入原空间");
+    this.setU16(ifd.offset, entries.length);
+    let cursor = ifd.offset + 2;
+    for (const entry of this.sortedByTag(entries)) {
       this.bytes.set(entry, cursor);
       cursor += 12;
     }
-    this.setU32(cursor, ifd.nextOffset);
+    this.setU32(cursor, nextOffset);
     cursor += 4;
     this.bytes.fill(0, cursor, ifd.offset + ifd.allocatedBytes);
+  }
+
+  // Writes an IFD at a fresh offset instead of in place, which lifts the
+  // "no more entries than before" limit. Entry value offsets are absolute, so
+  // everything an entry points at stays valid where it is.
+  writeIfdAt(offset: number, entries: Uint8Array[], nextOffset: number): void {
+    assertRange(offset + 2 + entries.length * 12 + 4 <= this.bytes.length, "IFD 写入越界");
+    this.setU16(offset, entries.length);
+    let cursor = offset + 2;
+    for (const entry of this.sortedByTag(entries)) {
+      this.bytes.set(entry, cursor);
+      cursor += 12;
+    }
+    this.setU32(cursor, nextOffset);
   }
 
   packedEntry(entry: TiffEntry): Uint8Array {
@@ -433,6 +469,42 @@ function rangesFor(reader: TiffReader, ifd: TiffIfd): { mode: "strips" | "tiles"
   return { mode, ranges: offsets.map((offset, index) => ({ offset, length: counts[index] })) };
 }
 
+// Every image payload in the file, main RAW and previews alike. A shell keeps
+// no pixels at all: the previews would otherwise travel with the shell (i.e.
+// publish the photo it was made from) and end up as the thumbnail of a file
+// whose pixels came from an entirely different camera.
+function allImagePayloadRanges(reader: TiffReader, ifds: TiffIfd[]): ByteRange[] {
+  const ranges: ByteRange[] = [];
+  for (const ifd of ifds) {
+    try {
+      ranges.push(...rangesFor(reader, ifd).ranges);
+    } catch {
+      // IFD carries no strip/tile table; nothing to strip out of it.
+    }
+  }
+  return ranges;
+}
+
+// Every byte the TIFF structure actually points at: the header, each IFD's
+// entry table, and any entry value too large to sit inline. Pixel payloads are
+// not in here — a StripOffsets entry's own data is the offset table, not the
+// pixels — so this is exactly what a shell needs to keep, and nothing else.
+// Tile-aligned padding between tiles is referenced by nothing and drops out,
+// which is what keeps a wrapped tiled DNG from inheriting the original's size.
+function referencedRanges(reader: TiffReader, ifds: TiffIfd[]): ByteRange[] {
+  const ranges: ByteRange[] = [{ offset: 0, length: 8 }];
+  for (const ifd of ifds) {
+    ranges.push({ offset: ifd.offset, length: ifd.allocatedBytes });
+    for (const entry of ifd.entries) {
+      const length = typeSize(entry.type) * entry.count;
+      if (length <= 4) continue;
+      const offset = reader.entryDataOffset(entry);
+      if (offset >= 0 && offset + length <= reader.bytes.length) ranges.push({ offset, length });
+    }
+  }
+  return ranges;
+}
+
 function mergeRanges(ranges: ByteRange[], fileSize: number): ByteRange[] {
   const merged: ByteRange[] = [];
   for (const range of [...ranges].sort((a, b) => a.offset - b.offset)) {
@@ -445,17 +517,6 @@ function mergeRanges(ranges: ByteRange[], fileSize: number): ByteRange[] {
     }
   }
   return merged;
-}
-
-function complementRanges(removed: ByteRange[], fileSize: number): ByteRange[] {
-  const kept: ByteRange[] = [];
-  let cursor = 0;
-  for (const range of removed) {
-    if (range.offset > cursor) kept.push({ offset: cursor, length: range.offset - cursor });
-    cursor = range.offset + range.length;
-  }
-  if (cursor < fileSize) kept.push({ offset: cursor, length: fileSize - cursor });
-  return kept;
 }
 
 export function inspectDng(buffer: ArrayBuffer, fileName = "local.dng"): DngAnalysis {
@@ -478,6 +539,8 @@ export function inspectDng(buffer: ArrayBuffer, fileName = "local.dng"): DngAnal
   const rawPayloadBytes = merged.reduce((sum, range) => sum + range.length, 0);
   const cfaEntry = reader.tag(rawIfd, 33422);
   const blackEntry = reader.tag(rawIfd, 50714);
+  const allImageRanges = allImagePayloadRanges(reader, ifds);
+  const allImageBytes = mergeRanges(allImageRanges, buffer.byteLength).reduce((sum, range) => sum + range.length, 0);
   return {
     fileName,
     fileSize: buffer.byteLength,
@@ -503,6 +566,9 @@ export function inspectDng(buffer: ArrayBuffer, fileName = "local.dng"): DngAnal
     blackLevelRepeatDim: reader.tagUnsigned(rawIfd, 50713, []),
     whiteLevel: reader.tagUnsigned(rawIfd, 50717, []),
     rawRanges: ranges,
+    allImageRanges,
+    previewPayloadBytes: allImageBytes - rawPayloadBytes,
+    referencedRanges: mergeRanges(referencedRanges(reader, ifds), buffer.byteLength),
     reader,
     rawIfd,
   };
@@ -517,8 +583,11 @@ async function sha256(value: Blob | ArrayBuffer): Promise<string> {
 export async function extractDngShell(file: File): Promise<ExtractedShell> {
   const buffer = await file.arrayBuffer();
   const analysis = inspectDng(buffer, file.name);
-  const removed = mergeRanges(analysis.rawRanges, file.size);
-  const kept = complementRanges(removed, file.size);
+  const removed = mergeRanges(analysis.allImageRanges, file.size);
+  // Keep only what the structure references, rather than everything that is not
+  // a payload: tiled DNGs pad between tiles, and carrying that padding would
+  // pin the output file to the original's size for no benefit.
+  const kept = analysis.referencedRanges;
   let blobOffset = 0;
   const keptRanges = kept.map((range) => {
     const value = { ...range, blobOffset } as Required<ByteRange>;
@@ -558,6 +627,7 @@ export async function extractDngShell(file: File): Promise<ExtractedShell> {
     keptRanges,
     shellPayloadBytes: blobOffset,
     removedRawBytes: analysis.rawPayloadBytes,
+    removedPreviewBytes: analysis.previewPayloadBytes,
   };
   const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
   const header = new Uint8Array(SHELL_HEADER_BYTES);
@@ -585,6 +655,7 @@ export async function extractDngShell(file: File): Promise<ExtractedShell> {
     shellRatio: blob.size / file.size,
     width: analysis.width,
     height: analysis.height,
+    bitsPerSample: analysis.bitsPerSample,
     compression: analysis.compression,
     compressionName: analysis.compressionName,
     storage: analysis.storage,
@@ -817,11 +888,77 @@ function rewriteRawStorage(reader: TiffReader, rawIfd: TiffIfd, stripOffset: num
   reader.rewriteIfd(rawIfd, entries);
 }
 
-function removeStaleDigests(reader: TiffReader): void {
+function readAsShotNeutral(reader: TiffReader): [number, number, number] | null {
   const root = reader.readIfd(reader.firstIfdOffset);
-  const removed = new Set([50781, 50972, 51111]);
+  const entry = reader.tag(root, 50728);
+  if (!entry || entry.count !== 3 || entry.type !== 5) return null;
+  const offset = reader.entryDataOffset(entry);
+  const values: number[] = [];
+  for (let index = 0; index < 3; index += 1) {
+    const denominator = reader.u32(offset + index * 8 + 4);
+    values.push(denominator ? reader.u32(offset + index * 8) / denominator : 0);
+  }
+  return values.every((value) => value > 0) ? [values[0], values[1], values[2]] : null;
+}
+
+// Points IFD0 at the freshly rendered thumbnail, drops the stale digests, and
+// reduces SubIFDs to the single RAW IFD so the shell's other previews — whose
+// payloads no longer exist — can no longer be reached.
+//
+// The rebuilt IFD0 usually needs more entries than the shell's had (a JPEG
+// thumbnail carries no RowsPerStrip, for instance), so it is written at a fresh
+// offset and the TIFF header is repointed rather than squeezed in place.
+function relocateRootIfd(
+  reader: TiffReader,
+  targetOffset: number,
+  rawIfdOffset: number,
+  thumbnail: Thumbnail | null,
+  thumbnailOffset: number,
+): void {
+  const root = reader.readIfd(reader.firstIfdOffset);
+  assertRange(root.offset !== rawIfdOffset, "壳的 IFD0 就是主 RAW IFD，暂不支持这种结构");
+
+  const removed = new Set([
+    330,                      // rebuilt to point at the RAW IFD alone
+    50781, 50972, 51111,      // digests invalidated by new pixels
+  ]);
+  if (thumbnail) {
+    // Geometry and storage of the thumbnail itself, plus the YCbCr tags that a
+    // JPEG thumbnail leaves behind and that make no sense for RGB data.
+    for (const tag of [256, 257, 259, 262, 273, 278, 279, 529, 530, 531, 532]) removed.add(tag);
+  }
+
   const entries = root.entries.filter((entry) => !removed.has(entry.tag)).map((entry) => reader.packedEntry(entry));
-  reader.rewriteIfd(root, entries);
+  if (thumbnail) {
+    entries.push(reader.inlineEntry(256, 4, thumbnail.width));
+    entries.push(reader.inlineEntry(257, 4, thumbnail.height));
+    entries.push(reader.inlineEntry(259, 3, 1));
+    entries.push(reader.inlineEntry(262, 3, 2));
+    entries.push(reader.inlineEntry(273, 4, thumbnailOffset));
+    entries.push(reader.inlineEntry(278, 4, thumbnail.height));
+    entries.push(reader.inlineEntry(279, 4, thumbnail.rgb.length));
+  }
+  entries.push(reader.inlineEntry(330, 4, rawIfdOffset));
+
+  // Any IFD chained after IFD0 would still describe a preview whose bytes are
+  // gone, so the chain ends here.
+  reader.writeIfdAt(targetOffset, entries, 0);
+  reader.setU32(4, targetOffset);
+}
+
+// Upper bound for the relocated IFD0. The shell's own IFD0 sits before the
+// first stripped payload, so the front of the shell payload is still a valid
+// TIFF prefix and its entry count can be read directly.
+function rootIfdReserve(payload: Uint8Array): number {
+  let entries = 64;
+  try {
+    const prefix = payload.slice(0, Math.min(payload.length, 1 << 18));
+    const reader = new TiffReader(prefix.buffer as ArrayBuffer);
+    entries = reader.readIfd(reader.firstIfdOffset).entries.length;
+  } catch {
+    // Fall back to a generous allowance; the cost of being wrong is bytes.
+  }
+  return 2 + (entries + 8) * 12 + 4;
 }
 
 export async function applyDecodedRawShell(source: DecodedPixelSource, shellBlob: Blob): Promise<AppliedDng> {
@@ -838,11 +975,19 @@ export async function applyDecodedRawShell(source: DecodedPixelSource, shellBlob
     : null;
   const raw = encodeRawBytes(source.data, source.width, manifest.byteOrder, mapping);
 
-  const removedIsTail = manifest.removedRanges.length === 1
-    && manifest.removedRanges[0].offset + manifest.removedRanges[0].length === manifest.originalSize
-    && manifest.keptRanges.every((range) => range.offset + range.length <= manifest.removedRanges[0].offset);
-  const baseSize = removedIsTail ? manifest.removedRanges[0].offset : manifest.originalSize;
-  const stripOffset = (baseSize + 3) & ~3;
+  // Kept bytes must stay at their original offsets — IFD entries point at them
+  // absolutely — so the output only has to reach the end of the last kept byte.
+  // Everything past that was payload and is replaced by what we append.
+  const baseSize = manifest.keptRanges.reduce((end, range) => Math.max(end, range.offset + range.length), 0);
+
+  // Layout: shell bytes, then the regenerated thumbnail, then the CFA strip.
+  // The thumbnail's size follows from the source geometry alone, so the output
+  // can be sized before the pixels are rendered.
+  const size = thumbnailSize(source.width, source.height);
+  const thumbnailBytes = size.width * size.height * 3;
+  const rootOffset = (baseSize + 3) & ~3;
+  const thumbnailOffset = (rootOffset + rootIfdReserve(payload) + 3) & ~3;
+  const stripOffset = (thumbnailOffset + thumbnailBytes + 3) & ~3;
   const output = new Uint8Array(stripOffset + raw.length);
   for (const range of manifest.keptRanges) {
     if (range.offset >= baseSize) continue;
@@ -853,9 +998,24 @@ export async function applyDecodedRawShell(source: DecodedPixelSource, shellBlob
 
   const reader = new TiffReader(output.buffer);
   const rawIfd = reader.readIfd(manifest.raw.ifdOffset);
+
+  // The shell's white balance is what a converter will apply to these pixels,
+  // so the thumbnail uses it too and ends up agreeing with the final render.
+  const thumbnail = generateThumbnail({
+    data: source.data,
+    width: source.width,
+    height: source.height,
+    cfaPatternHex: source.cfaPatternHex,
+    blackLevel2x2: source.blackLevel2x2,
+    whiteLevel: source.whiteLevel,
+    asShotNeutral: readAsShotNeutral(reader),
+  });
+  assertRange(thumbnail.rgb.length === thumbnailBytes, "缩略图尺寸与预留空间不一致");
+  output.set(thumbnail.rgb, thumbnailOffset);
+
   patchGeometry(reader, rawIfd, source);
   rewriteRawStorage(reader, rawIfd, stripOffset, source, raw.length);
-  removeStaleDigests(reader);
+  relocateRootIfd(reader, rootOffset, manifest.raw.ifdOffset, thumbnail, thumbnailOffset);
 
   const outputAnalysis = inspectDng(output.buffer, "output.dng");
   assertRange(outputAnalysis.width === source.width && outputAnalysis.height === source.height, "输出尺寸回读失败");
@@ -870,6 +1030,7 @@ export async function applyDecodedRawShell(source: DecodedPixelSource, shellBlob
     height: source.height,
     outputBytes: output.length,
     targetModel: target,
+    thumbnail: { width: thumbnail.width, height: thumbnail.height, rgb: thumbnail.rgb },
     levelMapping: mapping
       ? { sourceBlack: mapping.sourceBlack, sourceWhite: mapping.sourceWhite, shellBlack: mapping.shellBlack, shellWhite: mapping.shellWhite }
       : null,

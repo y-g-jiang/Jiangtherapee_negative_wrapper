@@ -1,53 +1,18 @@
-import {
-  AlertTriangle,
-  Archive,
-  Check,
-  ChevronRight,
-  Cpu,
-  Database,
-  Download,
-  FileArchive,
-  FileInput,
-  HardDrive,
-  Library,
-  LoaderCircle,
-  PackageOpen,
-  ShieldCheck,
-  Trash2,
-  Upload,
-  createIcons,
-} from "lucide";
+import { AlertTriangle, Check, Download, LoaderCircle, Trash2, createIcons } from "lucide";
 import {
   applyDecodedRawShell,
   extractDngShell,
   type AppliedDng,
-  type DngAnalysis,
   type ExtractedShell,
   type ShellCatalog,
   type ShellRecord,
-} from "./dng";
-import { getShell, listShells, removeShell, saveShell, type StoredShell } from "./library";
-import { decodePixelSource, inspectPixelSource, type PixelSourceInspection } from "./raw-source";
+} from "./dng.ts";
+import { buildCheckup, cfaValues, formatCfa, shellLevels, type CheckRow } from "./checkup.ts";
+import { getShell, listShells, removeShell, saveShell, type StoredShell } from "./library.ts";
+import { decodePixelSource, inspectPixelSource, type PixelSourceInspection } from "./raw-source.ts";
 import "./style.css";
 
-const iconSet = {
-  AlertTriangle,
-  Archive,
-  Check,
-  ChevronRight,
-  Cpu,
-  Database,
-  Download,
-  FileArchive,
-  FileInput,
-  HardDrive,
-  Library,
-  LoaderCircle,
-  PackageOpen,
-  ShieldCheck,
-  Trash2,
-  Upload,
-};
+const iconSet = { AlertTriangle, Check, Download, LoaderCircle, Trash2 };
 
 interface Selection {
   record: ShellRecord;
@@ -58,114 +23,101 @@ type ShellLoadState = "deferred" | "loading" | "ready" | "error";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 app.innerHTML = `
-  <div class="app-shell">
-    <header class="topbar">
-      <div class="brand">
-        <div class="brand-mark"><i data-lucide="package-open"></i></div>
-        <div><strong>DNG Shell Lab</strong><span>Browser pipeline</span></div>
+  <div class="lab">
+    <header class="masthead">
+      <div class="mark">
+        <span class="cfa" aria-hidden="true"><i class="c0"></i><i class="c1"></i><i class="c1"></i><i class="c2"></i></span>
+        <div>
+          <h1>DNG Shell Lab</h1>
+          <p>把一组像素装进另一台相机的机身</p>
+        </div>
       </div>
-      <div class="runtime-badges">
-        <span><i data-lucide="shield-check"></i> Local only</span>
-        <span><i data-lucide="cpu"></i> LibRaw WASM</span>
-      </div>
+      <dl class="runtime">
+        <div><dt>解码</dt><dd id="runtime-codec">LibRaw WASM</dd></div>
+        <div><dt>文件</dt><dd>不离开本机</dd></div>
+      </dl>
     </header>
 
-    <div class="workspace">
-      <aside class="library-panel">
-        <div class="panel-heading">
-          <div><span class="eyebrow">SHELL LIBRARY</span><h1>壳库</h1></div>
-          <div class="library-total" id="library-total">0</div>
-        </div>
-        <div class="library-scroll">
-          <section class="library-group">
-            <div class="group-title"><span>公开样本</span><span id="public-count">0</span></div>
-            <div id="public-shells" class="shell-list"></div>
-          </section>
-          <section class="library-group">
-            <div class="group-title"><span>本地壳</span><span id="local-count">0</span></div>
-            <div id="local-shells" class="shell-list"></div>
-          </section>
-        </div>
-      </aside>
+    <section class="stage">
+      <div class="stage-head">
+        <h2><span class="stage-index">壳</span>目标相机</h2>
+        <button class="more-toggle" id="toggle-more" hidden>更多壳</button>
+      </div>
+      <div class="camera-grid" id="cameras"></div>
+      <div class="camera-grid" id="cameras-more" hidden style="margin-top:12px"></div>
+    </section>
 
-      <main class="main-stage">
-        <section class="selected-shell-band" id="selected-shell">
-          <div class="selected-empty"><i data-lucide="library"></i><span>选择一个目标壳</span></div>
-        </section>
+    <section class="stage">
+      <div class="stage-head">
+        <h2><span class="stage-index">瓤</span>像素源</h2>
+        <span class="stage-note" id="source-state">待载入</span>
+      </div>
+      <label class="dropzone" id="source-drop" for="source-file">
+        <input id="source-file" type="file" accept=".dng,.arw,.rw2,.nef,.raf,.cr2,.cr3,image/x-adobe-dng" />
+        <strong>拖入或选择 RAW / DNG</strong>
+        <span>未压缩 DNG 直读，压缩 RAW 交给 worker 里的 LibRaw</span>
+      </label>
+      <div id="source-readout"></div>
+    </section>
 
-        <div class="workflow-grid">
-          <section class="tool-pane" id="extract-pane">
-            <div class="tool-title">
-              <div><span class="step-number">01</span><h2>脱数组</h2></div>
-              <span class="tool-state" id="extract-state">待输入</span>
-            </div>
-            <label class="drop-zone" id="extract-drop" for="extract-file">
-              <input id="extract-file" type="file" accept=".dng,image/x-adobe-dng" />
-              <i data-lucide="upload"></i>
-              <strong>载入 DNG</strong>
-              <span>主 RAW strip / tile 将从壳包排除</span>
-            </label>
-            <div class="result-surface" id="extract-result"></div>
-            <div class="command-row" id="extract-actions" hidden>
-              <button class="button secondary" id="save-shell"><i data-lucide="database"></i><span>存入本地壳库</span></button>
-              <button class="button icon-command" id="download-shell" title="下载壳包"><i data-lucide="download"></i></button>
-            </div>
-          </section>
+    <section class="stage">
+      <div class="stage-head">
+        <h2><span class="stage-index">检</span>套壳体检</h2>
+        <span class="stage-note">套壳会改变的四件事</span>
+      </div>
+      <div class="checkup" id="checkup">
+        <div class="checkup-empty">选一台目标相机，再放入像素源。</div>
+      </div>
+      <div class="actions">
+        <button class="button primary" id="apply-shell" disabled>生成 DNG</button>
+        <button class="button" id="download-output" hidden><i data-lucide="download"></i><span>下载</span></button>
+      </div>
+      <div id="output-readout"></div>
+    </section>
 
-          <section class="tool-pane" id="apply-pane">
-            <div class="tool-title">
-              <div><span class="step-number">02</span><h2>直接套壳</h2></div>
-              <span class="tool-state" id="apply-state">待输入</span>
-            </div>
-            <label class="drop-zone" id="source-drop" for="source-file">
-              <input id="source-file" type="file" accept=".dng,.arw,.rw2,.nef,.raf,.cr2,.cr3,image/x-adobe-dng" />
-              <i data-lucide="file-input"></i>
-              <strong>载入像素源 RAW / DNG</strong>
-              <span>未压缩 DNG 直读；压缩 RAW 由 WASM 解包</span>
-            </label>
-            <div class="result-surface" id="source-result"></div>
-            <div class="command-row apply-commands">
-              <button class="button primary" id="apply-shell" disabled><i data-lucide="package-open"></i><span>生成套壳 DNG</span></button>
-              <button class="button icon-command" id="download-output" title="下载输出 DNG" hidden><i data-lucide="download"></i></button>
-            </div>
-          </section>
-        </div>
-
-        <section class="capability-band">
-          <div class="capability-title"><span class="eyebrow">DEPLOYMENT GATE</span><h2>浏览器部署判定</h2></div>
-          <div class="capability-grid">
-            <div><i data-lucide="check"></i><span>IFD 与壳包</span><strong>TypeScript 可直接运行</strong></div>
-            <div><i data-lucide="check"></i><span>大文件输出</span><strong>Blob 零上传生成</strong></div>
-            <div><i data-lucide="check"></i><span>本地壳库</span><strong>IndexedDB 持久化</strong></div>
-            <div><i data-lucide="check"></i><span>压缩 RAW 解码</span><strong>LibRaw WASM 已接入</strong></div>
+    <section class="stage">
+      <details class="own-shell" id="own-shell">
+        <summary>用自己的 DNG 做一个壳</summary>
+        <div class="body">
+          <label class="dropzone" id="extract-drop" for="extract-file">
+            <input id="extract-file" type="file" accept=".dng,image/x-adobe-dng" />
+            <strong>拖入一张 DNG</strong>
+            <span>主 RAW 与全部预览都会被剥掉，只留元数据</span>
+          </label>
+          <div id="extract-readout"></div>
+          <div class="actions" id="extract-actions" hidden>
+            <button class="button" id="save-shell">存入本地壳库</button>
+            <button class="button" id="download-shell"><i data-lucide="download"></i><span>下载壳包</span></button>
           </div>
-        </section>
-      </main>
-    </div>
+        </div>
+      </details>
+    </section>
 
-    <footer class="statusbar">
+    <footer class="statusbar" id="statusbar">
       <div id="status"><span class="status-dot"></span><span>就绪</span></div>
-      <div id="memory-note">文件不会离开浏览器</div>
+      <div>照片只在这个页面里处理</div>
     </footer>
   </div>
 `;
 
-const publicList = document.querySelector<HTMLDivElement>("#public-shells")!;
-const localList = document.querySelector<HTMLDivElement>("#local-shells")!;
-const selectedShell = document.querySelector<HTMLElement>("#selected-shell")!;
-const extractInput = document.querySelector<HTMLInputElement>("#extract-file")!;
+const cameraGrid = document.querySelector<HTMLDivElement>("#cameras")!;
+const cameraGridMore = document.querySelector<HTMLDivElement>("#cameras-more")!;
+const toggleMore = document.querySelector<HTMLButtonElement>("#toggle-more")!;
 const sourceInput = document.querySelector<HTMLInputElement>("#source-file")!;
-const extractDrop = document.querySelector<HTMLLabelElement>("#extract-drop")!;
 const sourceDrop = document.querySelector<HTMLLabelElement>("#source-drop")!;
-const extractResult = document.querySelector<HTMLDivElement>("#extract-result")!;
-const sourceResult = document.querySelector<HTMLDivElement>("#source-result")!;
-const extractState = document.querySelector<HTMLSpanElement>("#extract-state")!;
-const applyState = document.querySelector<HTMLSpanElement>("#apply-state")!;
+const sourceReadout = document.querySelector<HTMLDivElement>("#source-readout")!;
+const sourceState = document.querySelector<HTMLSpanElement>("#source-state")!;
+const checkupPanel = document.querySelector<HTMLDivElement>("#checkup")!;
+const applyButton = document.querySelector<HTMLButtonElement>("#apply-shell")!;
+const downloadOutputButton = document.querySelector<HTMLButtonElement>("#download-output")!;
+const outputReadout = document.querySelector<HTMLDivElement>("#output-readout")!;
+const extractInput = document.querySelector<HTMLInputElement>("#extract-file")!;
+const extractDrop = document.querySelector<HTMLLabelElement>("#extract-drop")!;
+const extractReadout = document.querySelector<HTMLDivElement>("#extract-readout")!;
 const extractActions = document.querySelector<HTMLDivElement>("#extract-actions")!;
 const saveShellButton = document.querySelector<HTMLButtonElement>("#save-shell")!;
 const downloadShellButton = document.querySelector<HTMLButtonElement>("#download-shell")!;
-const applyButton = document.querySelector<HTMLButtonElement>("#apply-shell")!;
-const downloadOutputButton = document.querySelector<HTMLButtonElement>("#download-output")!;
+const statusbar = document.querySelector<HTMLElement>("#statusbar")!;
 
 let catalog: ShellCatalog = { format: "", shellCount: 0, shells: [] };
 let localShells: StoredShell[] = [];
@@ -174,6 +126,7 @@ let extracted: ExtractedShell | null = null;
 let sourceFile: File | null = null;
 let sourceAnalysis: PixelSourceInspection | null = null;
 let output: AppliedDng | null = null;
+let showMore = false;
 const publicShellCache = new Map<string, Blob>();
 const publicShellStates = new Map<string, ShellLoadState>();
 
@@ -204,85 +157,84 @@ function escapeHtml(value: unknown): string {
 
 function setStatus(message: string, busy = false): void {
   const status = document.querySelector<HTMLDivElement>("#status")!;
-  status.classList.toggle("busy", busy);
+  statusbar.classList.toggle("busy", busy);
   status.innerHTML = `${busy ? '<i data-lucide="loader-circle"></i>' : '<span class="status-dot"></span>'}<span>${escapeHtml(message)}</span>`;
   refreshIcons();
 }
 
-function shellRow(record: ShellRecord, location: "public" | "local"): string {
+function cfaSwatch(hex: string | null | undefined, small = false): string {
+  const values = cfaValues(hex) ?? [];
+  const cells = values.length === 4
+    ? values.map((value) => `<i class="c${value <= 2 ? value : "x"}"></i>`).join("")
+    : '<i class="cx"></i><i class="cx"></i><i class="cx"></i><i class="cx"></i>';
+  return `<span class="cfa${small ? " small" : ""}" aria-hidden="true">${cells}</span>`;
+}
+
+function readout(entries: [string, string][]): string {
+  return `<div class="readout">${entries
+    .map(([key, value]) => `<div><span class="key">${escapeHtml(key)}</span><span class="value">${escapeHtml(value)}</span></div>`)
+    .join("")}</div>`;
+}
+
+/* ----------------------------------------------------------------- cameras */
+
+function cameraCard(record: ShellRecord, location: "public" | "local"): string {
   const selected = selection?.record.id === record.id && selection.location === location;
+  const levels = shellLevels(record);
+  const black = levels.black ? Math.max(...levels.black) : null;
+  const range = levels.white && black !== null ? `${black}–${levels.white}` : "未记录";
+  const megapixels = (record.width * record.height) / 1e6;
   return `
-    <div class="shell-row ${selected ? "selected" : ""}" data-shell-id="${escapeHtml(record.id)}" data-location="${location}">
-      <button class="shell-select" aria-label="选择 ${escapeHtml(record.model)}">
-        <span class="shell-camera">${escapeHtml(record.make)}</span>
-        <strong>${escapeHtml(record.model)}</strong>
-        <span>${record.width}×${record.height} · ${record.compressionName}</span>
-      </button>
-      <div class="shell-size"><strong>${formatBytes(record.packageBytes)}</strong><span>${(record.shellRatio * 100).toFixed(2)}%</span></div>
-      ${location === "local" ? '<button class="row-icon delete-shell" title="删除本地壳"><i data-lucide="trash-2"></i></button>' : '<i class="row-arrow" data-lucide="chevron-right"></i>'}
-    </div>`;
+    <button class="camera-card" type="button" aria-pressed="${selected}"
+            data-shell-id="${escapeHtml(record.id)}" data-location="${location}">
+      <span class="camera-id">
+        ${cfaSwatch(record.cfaPattern?.hex)}
+        <span class="camera-name">
+          <strong>${escapeHtml(record.model)}</strong>
+          <span>${escapeHtml(record.make)}</span>
+        </span>
+      </span>
+      <span class="camera-specs">
+        <span>${record.width}×${record.height}</span><span>${megapixels.toFixed(1)} MP</span>
+        <span>${formatCfa(record.cfaPattern?.hex)}</span><span>电平 ${range}</span>
+      </span>
+      <span class="camera-foot">
+        <span>壳 ${formatBytes(record.packageBytes)}</span>
+        ${location === "local"
+          ? '<span class="card-delete" role="button" tabindex="0" title="删除本地壳"><i data-lucide="trash-2"></i></span>'
+          : `<span>${(record.shellRatio * 100).toFixed(2)}% 原体积</span>`}
+      </span>
+    </button>`;
 }
 
-function renderLibrary(): void {
-  publicList.innerHTML = catalog.shells.map((record) => shellRow(record, "public")).join("");
-  localList.innerHTML = localShells.length
-    ? localShells.map((item) => shellRow(item.record, "local")).join("")
-    : '<div class="library-empty">尚无本地壳</div>';
-  document.querySelector("#public-count")!.textContent = String(catalog.shells.length);
-  document.querySelector("#local-count")!.textContent = String(localShells.length);
-  document.querySelector("#library-total")!.textContent = String(catalog.shells.length + localShells.length);
-  document.querySelectorAll<HTMLElement>(".shell-row").forEach((row) => {
-    row.querySelector(".shell-select")?.addEventListener("click", () => selectShell(row.dataset.shellId!, row.dataset.location as "public" | "local"));
-    row.querySelector(".delete-shell")?.addEventListener("click", async (event) => {
-      event.stopPropagation();
-      await removeShell(row.dataset.shellId!);
-      if (selection?.record.id === row.dataset.shellId && selection?.location === "local") selection = null;
-      await loadLocalLibrary();
-      renderSelection();
+function renderCameras(): void {
+  const featured = new Set(catalog.featured ?? []);
+  const primary = catalog.shells.filter((record) => featured.size === 0 || featured.has(record.id));
+  const rest = catalog.shells.filter((record) => featured.size > 0 && !featured.has(record.id));
+
+  cameraGrid.innerHTML = primary.map((record) => cameraCard(record, "public")).join("");
+  const localCards = localShells.map((item) => cameraCard(item.record, "local")).join("");
+  cameraGridMore.innerHTML = rest.map((record) => cameraCard(record, "public")).join("") + localCards;
+  const moreCount = rest.length + localShells.length;
+  toggleMore.hidden = moreCount === 0;
+  toggleMore.textContent = showMore ? "收起" : `更多壳 (${moreCount})`;
+  cameraGridMore.hidden = !showMore || moreCount === 0;
+
+  for (const card of document.querySelectorAll<HTMLButtonElement>(".camera-card")) {
+    card.addEventListener("click", (event) => {
+      if ((event.target as HTMLElement).closest(".card-delete")) return;
+      void selectShell(card.dataset.shellId!, card.dataset.location as "public" | "local");
     });
-  });
-  refreshIcons();
-}
-
-function renderSelection(): void {
-  if (!selection) {
-    selectedShell.innerHTML = '<div class="selected-empty"><i data-lucide="library"></i><span>选择一个目标壳</span></div>';
-    applyButton.disabled = true;
-    refreshIcons();
-    return;
+    card.querySelector(".card-delete")?.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const id = card.dataset.shellId!;
+      await removeShell(id);
+      if (selection?.record.id === id && selection.location === "local") selection = null;
+      await loadLocalLibrary();
+      renderCheckup();
+      setStatus("本地壳已删除");
+    });
   }
-  const record = selection.record;
-  const loadState = selection.location === "local"
-    ? "本地可用"
-    : publicShellStates.get(record.id) === "loading"
-      ? "加载中"
-      : publicShellStates.get(record.id) === "ready"
-        ? "已缓存"
-        : publicShellStates.get(record.id) === "error"
-          ? "加载失败"
-          : "按需加载";
-  selectedShell.innerHTML = `
-    <div class="selected-identity">
-      <span class="eyebrow">TARGET SHELL · ${selection.location === "public" ? "PUBLIC · LAZY" : "LOCAL"}</span>
-      <div><h2>${escapeHtml(record.model)}</h2><span>${escapeHtml(record.make)}</span></div>
-    </div>
-    <div class="selected-metrics">
-      <div><span>RAW</span><strong>${record.width}×${record.height}</strong></div>
-      <div><span>壳包</span><strong>${formatBytes(record.packageBytes)}</strong></div>
-      <div><span>原文件占比</span><strong>${(record.shellRatio * 100).toFixed(2)}%</strong></div>
-      <div><span>载入状态</span><strong>${loadState}</strong></div>
-    </div>
-    <button class="button icon-command selected-download" id="selected-download" title="下载目标壳"><i data-lucide="download"></i></button>`;
-  document.querySelector("#selected-download")!.addEventListener("click", async () => {
-    try {
-      const blob = await selectedShellBlob();
-      downloadBlob(blob, record.file);
-      setStatus(`${record.model} 壳已载入并缓存`);
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : String(error));
-    }
-  });
-  updateApplyAvailability();
   refreshIcons();
 }
 
@@ -294,128 +246,217 @@ async function selectShell(id: string, location: "public" | "local"): Promise<vo
   selection = { record, location };
   output = null;
   downloadOutputButton.hidden = true;
-  renderLibrary();
-  renderSelection();
+  outputReadout.innerHTML = "";
+  renderCameras();
+  renderCheckup();
+  setStatus(`目标相机: ${record.model}`);
 }
 
 async function selectedShellBlob(): Promise<Blob> {
-  if (!selection) throw new Error("尚未选择目标壳");
-  if (selection.location === "public") {
-    const selected = selection;
-    const cached = publicShellCache.get(selected.record.id);
-    if (cached) return cached;
-    publicShellStates.set(selected.record.id, "loading");
-    renderSelection();
-    setStatus(`正在按需载入 ${selected.record.model} 壳`, true);
-    try {
-      const response = await fetch(`shells/${encodeURIComponent(selected.record.file)}`);
-      if (!response.ok) throw new Error(`读取公开壳失败: HTTP ${response.status}`);
-      const blob = await response.blob();
-      if (blob.size !== selected.record.packageBytes) {
-        throw new Error(`壳包长度 ${blob.size} 与目录 ${selected.record.packageBytes} 不一致`);
-      }
-      publicShellCache.set(selected.record.id, blob);
-      publicShellStates.set(selected.record.id, "ready");
-      if (selection?.record.id === selected.record.id && selection.location === "public") renderSelection();
-      return blob;
-    } catch (error) {
-      publicShellStates.set(selected.record.id, "error");
-      if (selection?.record.id === selected.record.id && selection.location === "public") renderSelection();
-      throw error;
-    }
+  if (!selection) throw new Error("尚未选择目标相机");
+  if (selection.location === "local") {
+    const item = await getShell(selection.record.id);
+    if (!item) throw new Error("本地壳已不存在");
+    return item.blob;
   }
-  const item = await getShell(selection.record.id);
-  if (!item) throw new Error("本地壳已不存在");
-  return item.blob;
-}
-
-function metricGrid(analysis: DngAnalysis, packageBytes?: number): string {
-  return `
-    <div class="metric-grid">
-      <div><span>机型</span><strong>${escapeHtml(analysis.model)}</strong></div>
-      <div><span>RAW 尺寸</span><strong>${analysis.width}×${analysis.height}</strong></div>
-      <div><span>主数组</span><strong>${formatBytes(analysis.rawPayloadBytes)}</strong></div>
-      <div><span>${packageBytes ? "壳包" : "壳数据"}</span><strong>${formatBytes(packageBytes ?? analysis.shellBytes)}</strong></div>
-      <div><span>占比</span><strong>${((packageBytes ?? analysis.shellBytes) / analysis.fileSize * 100).toFixed(2)}%</strong></div>
-      <div><span>存储</span><strong>${analysis.compressionName} / ${analysis.storageSegmentCount}</strong></div>
-    </div>`;
-}
-
-function sourceMetricGrid(analysis: PixelSourceInspection): string {
-  const dimensions = analysis.width && analysis.height
-    ? `${analysis.width}×${analysis.height}`
-    : "解码时读取";
-  const rawBytes = analysis.rawPayloadBytes ? formatBytes(analysis.rawPayloadBytes) : "解码时确定";
-  return `
-    <div class="metric-grid">
-      <div><span>机型</span><strong>${escapeHtml(analysis.model)}</strong></div>
-      <div><span>RAW 尺寸</span><strong>${dimensions}</strong></div>
-      <div><span>解码数组</span><strong>${rawBytes}</strong></div>
-      <div><span>输入文件</span><strong>${formatBytes(analysis.fileSize)}</strong></div>
-      <div><span>路径</span><strong>${analysis.decoder === "direct" ? "直接读取" : "WASM worker"}</strong></div>
-      <div><span>格式</span><strong>${escapeHtml(analysis.sourceFormat)}</strong></div>
-    </div>`;
-}
-
-async function handleExtract(file: File): Promise<void> {
-  extractState.textContent = "处理中";
-  extractDrop.classList.add("loading");
-  extractResult.innerHTML = "";
-  extractActions.hidden = true;
-  setStatus(`正在脱数组: ${file.name}`, true);
+  const selected = selection;
+  const cached = publicShellCache.get(selected.record.id);
+  if (cached) return cached;
+  publicShellStates.set(selected.record.id, "loading");
+  setStatus(`正在载入 ${selected.record.model} 壳`, true);
   try {
-    extracted = await extractDngShell(file);
-    extractResult.innerHTML = metricGrid(extracted.analysis, extracted.blob.size);
-    extractActions.hidden = false;
-    extractState.textContent = "已完成";
-    extractState.className = "tool-state success";
-    setStatus(`已生成 ${extracted.fileName}`);
+    const response = await fetch(`shells/${encodeURIComponent(selected.record.file)}`);
+    if (!response.ok) throw new Error(`读取壳失败: HTTP ${response.status}`);
+    const blob = await response.blob();
+    if (blob.size !== selected.record.packageBytes) {
+      throw new Error(`壳包长度 ${blob.size} 与目录记录的 ${selected.record.packageBytes} 不一致`);
+    }
+    publicShellCache.set(selected.record.id, blob);
+    publicShellStates.set(selected.record.id, "ready");
+    return blob;
   } catch (error) {
-    extracted = null;
-    extractState.textContent = "失败";
-    extractState.className = "tool-state error";
-    extractResult.innerHTML = `<div class="error-message"><i data-lucide="alert-triangle"></i><span>${escapeHtml(error instanceof Error ? error.message : error)}</span></div>`;
-    setStatus("脱数组失败");
-  } finally {
-    extractDrop.classList.remove("loading");
-    refreshIcons();
+    publicShellStates.set(selected.record.id, "error");
+    throw error;
   }
 }
+
+/* ---------------------------------------------------------------- check-up */
+
+function checkRow(row: CheckRow): string {
+  return `
+    <div class="check-row">
+      <span class="check-label"><span class="verdict ${row.verdict}"></span>${escapeHtml(row.label)}</span>
+      <span class="check-value">${row.label === "CFA" ? cfaSwatch(sourceAnalysis?.cfaPatternHex, true) : ""}${escapeHtml(row.source)}</span>
+      <span class="check-value">${row.label === "CFA" ? cfaSwatch(selection?.record.cfaPattern?.hex, true) : ""}${escapeHtml(row.shell)}</span>
+      <span class="check-note">${escapeHtml(row.note)}</span>
+    </div>`;
+}
+
+function renderCheckup(): void {
+  applyButton.disabled = !selection || !sourceFile || !sourceAnalysis;
+  if (!selection || !sourceAnalysis) {
+    checkupPanel.innerHTML = `<div class="checkup-empty">${
+      !selection && !sourceAnalysis ? "选一台目标相机，再放入像素源。"
+        : !selection ? "还差一台目标相机。"
+        : "还差一个像素源。"
+    }</div>`;
+    return;
+  }
+  const rows = buildCheckup(sourceAnalysis, selection.record);
+  checkupPanel.innerHTML = `
+    <div class="checkup-head"><span>项目</span><span>源</span><span>壳 · ${escapeHtml(selection.record.model)}</span><span>输出会是什么</span></div>
+    ${rows.map(checkRow).join("")}`;
+  refreshIcons();
+}
+
+/* ------------------------------------------------------------------ source */
 
 async function handleSource(file: File): Promise<void> {
   sourceFile = file;
   sourceAnalysis = null;
   output = null;
   downloadOutputButton.hidden = true;
+  outputReadout.innerHTML = "";
   sourceDrop.classList.add("loading");
-  applyState.textContent = "检查中";
-  setStatus(`正在检查像素源: ${file.name}`, true);
+  sourceState.textContent = "检查中";
+  setStatus(`正在检查 ${file.name}`, true);
   try {
     sourceAnalysis = await inspectPixelSource(file);
-    const direct = sourceAnalysis.decoder === "direct";
-    sourceResult.innerHTML = `${sourceMetricGrid(sourceAnalysis)}
-      <div class="eligibility ok">
-        <i data-lucide="check"></i>
-        <span>${direct ? "可直接进入浏览器套壳" : "压缩源可由 LibRaw WASM 解成 16-bit CFA"}</span>
-      </div>`;
-    applyState.textContent = direct ? "可直套" : "WASM 就绪";
-    applyState.className = "tool-state success";
-    setStatus(direct ? "像素源可直接读取" : "压缩像素源可用");
+    const analysis = sourceAnalysis;
+    sourceReadout.innerHTML = readout([
+      ["文件", analysis.fileName],
+      ["机型", analysis.model],
+      ["尺寸", analysis.width ? `${analysis.width}×${analysis.height}` : "解码后确定"],
+      ["格式", analysis.sourceFormat],
+      ["路径", analysis.decoder === "direct" ? "直接读取" : "LibRaw worker"],
+      ["大小", formatBytes(analysis.fileSize)],
+    ]);
+    sourceState.textContent = analysis.decoder === "direct" ? "可直读" : "需解码";
+    setStatus("像素源就绪");
   } catch (error) {
-    applyState.textContent = "失败";
-    applyState.className = "tool-state error";
-    sourceResult.innerHTML = `<div class="error-message"><i data-lucide="alert-triangle"></i><span>${escapeHtml(error instanceof Error ? error.message : error)}</span></div>`;
+    sourceFile = null;
+    sourceState.textContent = "无法读取";
+    sourceReadout.innerHTML = `<div class="error-message"><i data-lucide="alert-triangle"></i><span>${escapeHtml(error instanceof Error ? error.message : error)}</span></div>`;
     setStatus("像素源检查失败");
   } finally {
     sourceDrop.classList.remove("loading");
-    updateApplyAvailability();
+    renderCheckup();
     refreshIcons();
   }
 }
 
-function updateApplyAvailability(): void {
-  applyButton.disabled = !selection || !sourceFile || !sourceAnalysis;
+/* ------------------------------------------------------------------ output */
+
+function drawThumbnail(canvas: HTMLCanvasElement, thumbnail: AppliedDng["thumbnail"]): void {
+  canvas.width = thumbnail.width;
+  canvas.height = thumbnail.height;
+  const context = canvas.getContext("2d");
+  if (!context) return;
+  const image = context.createImageData(thumbnail.width, thumbnail.height);
+  for (let source = 0, target = 0; source < thumbnail.rgb.length; source += 3, target += 4) {
+    image.data[target] = thumbnail.rgb[source];
+    image.data[target + 1] = thumbnail.rgb[source + 1];
+    image.data[target + 2] = thumbnail.rgb[source + 2];
+    image.data[target + 3] = 255;
+  }
+  context.putImageData(image, 0, 0);
 }
+
+function renderOutput(applied: AppliedDng, notes: string[]): void {
+  const mapping = applied.levelMapping;
+  outputReadout.innerHTML = `
+    <div class="output">
+      <canvas id="output-thumb" width="${applied.thumbnail.width}" height="${applied.thumbnail.height}"></canvas>
+      <div class="output-body">
+        <strong>${escapeHtml(applied.fileName)}</strong>
+        <p>${applied.width}×${applied.height} · ${formatBytes(applied.outputBytes)} · 缩略图由这些像素现算，不是壳原来那张照片</p>
+        ${notes.map((note) => `<div class="note-message"><i data-lucide="check"></i><span>${escapeHtml(note)}</span></div>`).join("")}
+        <div class="note-message"><i data-lucide="check"></i><span>${
+          mapping
+            ? `像素已从源电平 ${escapeHtml(mapping.sourceBlack.join("/"))}–${mapping.sourceWhite} 映射到壳电平 ${escapeHtml(mapping.shellBlack.join("/"))}–${mapping.shellWhite}`
+            : "源或壳缺少黑/白电平，像素逐位写入，未做电平对齐"
+        }</span></div>
+      </div>
+    </div>`;
+  drawThumbnail(document.querySelector<HTMLCanvasElement>("#output-thumb")!, applied.thumbnail);
+  refreshIcons();
+}
+
+applyButton.addEventListener("click", async () => {
+  if (!sourceFile || !selection || !sourceAnalysis) return;
+  const inspection = sourceAnalysis;
+  applyButton.disabled = true;
+  setStatus(`正在套 ${selection.record.model} 壳`, true);
+  try {
+    const shell = await selectedShellBlob();
+    const decoded = await decodePixelSource(sourceFile, inspection, (message) => setStatus(message, true));
+    setStatus(`正在封装 ${decoded.width}×${decoded.height} CFA`, true);
+    output = await applyDecodedRawShell(decoded, shell);
+    renderOutput(output, decoded.notes ?? []);
+    downloadOutputButton.hidden = false;
+    setStatus(`已生成 ${output.fileName}`);
+  } catch (error) {
+    outputReadout.innerHTML = `<div class="error-message"><i data-lucide="alert-triangle"></i><span>${escapeHtml(error instanceof Error ? error.message : error)}</span></div>`;
+    setStatus("套壳失败");
+    refreshIcons();
+  } finally {
+    renderCheckup();
+  }
+});
+
+downloadOutputButton.addEventListener("click", () => {
+  if (output) downloadBlob(output.blob, output.fileName);
+});
+
+/* --------------------------------------------------------------- own shell */
+
+async function handleExtract(file: File): Promise<void> {
+  extractDrop.classList.add("loading");
+  extractReadout.innerHTML = "";
+  extractActions.hidden = true;
+  setStatus(`正在脱壳 ${file.name}`, true);
+  try {
+    extracted = await extractDngShell(file);
+    const { analysis, blob, manifest } = extracted;
+    extractReadout.innerHTML = readout([
+      ["机型", `${analysis.make} ${analysis.model}`],
+      ["尺寸", `${analysis.width}×${analysis.height}`],
+      ["CFA", formatCfa(analysis.cfaPatternHex)],
+      ["壳包", formatBytes(blob.size)],
+      ["剥离 RAW", formatBytes(manifest.removedRawBytes)],
+      ["剥离预览", formatBytes(manifest.removedPreviewBytes ?? 0)],
+    ]);
+    extractActions.hidden = false;
+    setStatus(`已生成 ${extracted.fileName}`);
+  } catch (error) {
+    extracted = null;
+    extractReadout.innerHTML = `<div class="error-message"><i data-lucide="alert-triangle"></i><span>${escapeHtml(error instanceof Error ? error.message : error)}</span></div>`;
+    setStatus("脱壳失败");
+  } finally {
+    extractDrop.classList.remove("loading");
+    refreshIcons();
+  }
+}
+
+saveShellButton.addEventListener("click", async () => {
+  if (!extracted) return;
+  await saveShell({
+    id: extracted.record.id,
+    record: extracted.record,
+    blob: extracted.blob,
+    createdAt: new Date().toISOString(),
+  });
+  await loadLocalLibrary();
+  showMore = true;
+  await selectShell(extracted.record.id, "local");
+  setStatus("壳已存入本地壳库");
+});
+
+downloadShellButton.addEventListener("click", () => {
+  if (extracted) downloadBlob(extracted.blob, extracted.fileName);
+});
+
+/* ------------------------------------------------------------------- plumb */
 
 function downloadBlob(blob: Blob, fileName: string): void {
   const url = URL.createObjectURL(blob);
@@ -444,89 +485,52 @@ function bindDropZone(label: HTMLLabelElement, input: HTMLInputElement, handler:
     });
   }
   label.addEventListener("drop", (event) => {
-    const file = event.dataTransfer?.files[0];
+    const file = (event as DragEvent).dataTransfer?.files[0];
     if (file) void handler(file);
   });
 }
 
 async function loadLocalLibrary(): Promise<void> {
   localShells = await listShells();
-  renderLibrary();
+  renderCameras();
 }
 
-saveShellButton.addEventListener("click", async () => {
-  if (!extracted) return;
-  await saveShell({
-    id: extracted.record.id,
-    record: extracted.record,
-    blob: extracted.blob,
-    createdAt: new Date().toISOString(),
-  });
-  await loadLocalLibrary();
-  await selectShell(extracted.record.id, "local");
-  setStatus("壳包已写入 IndexedDB");
+toggleMore.addEventListener("click", () => {
+  showMore = !showMore;
+  renderCameras();
 });
 
-downloadShellButton.addEventListener("click", () => {
-  if (extracted) downloadBlob(extracted.blob, extracted.fileName);
+// A thrown render must say so instead of leaving an empty panel behind.
+window.addEventListener("error", (event) => {
+  setStatus(`界面出错：${event.message}`);
+});
+window.addEventListener("unhandledrejection", (event) => {
+  setStatus(`界面出错：${event.reason instanceof Error ? event.reason.message : String(event.reason)}`);
 });
 
-applyButton.addEventListener("click", async () => {
-  if (!sourceFile || !selection || !sourceAnalysis) return;
-  const inspection = sourceAnalysis;
-  applyButton.disabled = true;
-  applyState.textContent = "生成中";
-  setStatus(`正在套用 ${selection.record.model} 壳`, true);
-  try {
-    const shell = await selectedShellBlob();
-    const decoded = await decodePixelSource(sourceFile, inspection, (message) => setStatus(message, true));
-    setStatus(`正在封装 ${decoded.width}×${decoded.height} CFA`, true);
-    output = await applyDecodedRawShell(decoded, shell);
-    sourceResult.insertAdjacentHTML("beforeend", `
-      <div class="output-result"><i data-lucide="file-archive"></i><div><span>输出</span><strong>${escapeHtml(output.fileName)}</strong><small>${output.width}×${output.height} · ${formatBytes(output.outputBytes)}</small></div></div>`);
-    // Cropping and level remapping both change the pixels that get written, so
-    // neither may happen silently.
-    for (const note of decoded.notes ?? []) {
-      sourceResult.insertAdjacentHTML("beforeend", `<div class="note-message"><i data-lucide="crop"></i><span>${escapeHtml(note)}</span></div>`);
-    }
-    const mapping = output.levelMapping;
-    sourceResult.insertAdjacentHTML("beforeend", mapping
-      ? `<div class="note-message"><i data-lucide="sliders"></i><span>像素已从源电平 ${escapeHtml(mapping.sourceBlack.join("/"))}–${mapping.sourceWhite} 线性映射到壳电平 ${escapeHtml(mapping.shellBlack.join("/"))}–${mapping.shellWhite}</span></div>`
-      : `<div class="note-message"><i data-lucide="alert-triangle"></i><span>源或壳缺少黑/白电平，像素逐位写入，未做电平对齐</span></div>`);
-    downloadOutputButton.hidden = false;
-    applyState.textContent = "已生成";
-    applyState.className = "tool-state success";
-    setStatus(`已生成 ${output.fileName}`);
-  } catch (error) {
-    applyState.textContent = "失败";
-    applyState.className = "tool-state error";
-    sourceResult.insertAdjacentHTML("beforeend", `<div class="error-message"><i data-lucide="alert-triangle"></i><span>${escapeHtml(error instanceof Error ? error.message : error)}</span></div>`);
-    setStatus("套壳失败");
-  } finally {
-    updateApplyAvailability();
-    refreshIcons();
-  }
-});
-
-downloadOutputButton.addEventListener("click", () => {
-  if (output) downloadBlob(output.blob, output.fileName);
-});
-
-bindDropZone(extractDrop, extractInput, handleExtract);
 bindDropZone(sourceDrop, sourceInput, handleSource);
+bindDropZone(extractDrop, extractInput, handleExtract);
 
 async function bootstrap(): Promise<void> {
-  setStatus("正在载入壳库", true);
-  const response = await fetch("catalog.json");
-  if (!response.ok) throw new Error(`catalog.json: HTTP ${response.status}`);
-  catalog = await response.json() as ShellCatalog;
-  localShells = await listShells();
-  renderLibrary();
-  if (catalog.shells[0]) await selectShell(catalog.shells[0].id, "public");
-  setStatus(`已载入 ${catalog.shells.length} 个公开壳`);
+  setStatus("正在读取壳目录", true);
+  try {
+    const response = await fetch("catalog.json");
+    if (!response.ok) throw new Error(`catalog.json HTTP ${response.status}`);
+    catalog = await response.json();
+    setStatus(`壳目录就绪，共 ${catalog.shells.length} 个`);
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error));
+  }
+  // Public shells are painted before IndexedDB is touched: a storage layer that
+  // is blocked, slow, or simply never answers (private windows, headless
+  // browsers) must not hold up the whole interface.
+  renderCameras();
+  renderCheckup();
+  refreshIcons();
+
+  loadLocalLibrary().catch((error) => {
+    setStatus(`本地壳库不可用，公开壳仍可使用：${error instanceof Error ? error.message : String(error)}`);
+  });
 }
 
-refreshIcons();
-void bootstrap().catch((error) => {
-  setStatus(error instanceof Error ? error.message : String(error));
-});
+void bootstrap();
