@@ -1,4 +1,4 @@
-import { computeTransfer, diagonalGain, gainedNeutral, type CameraColor, type Matrix3, type Vector3 } from "./color.ts";
+import { shotKelvin, type CameraColor, type Matrix3, type Vector3 } from "./color.ts";
 import { generateThumbnail, thumbnailSize, type Thumbnail } from "./preview.ts";
 
 const TYPE_SIZES: Record<number, number> = {
@@ -155,6 +155,8 @@ export interface DngAnalysis {
   /** Bytes the TIFF structure points at; what a shell keeps. */
   referencedRanges: ByteRange[];
   cameraColor: CameraColor;
+  forwardMatrix1: Matrix3 | null;
+  forwardMatrix2: Matrix3 | null;
   reader: TiffReader;
   rawIfd: TiffIfd;
 }
@@ -204,8 +206,10 @@ export interface DecodedPixelSource {
   // cblack order, which cannot be mapped to positions without `filters`.
   blackLevel2x2: [number, number, number, number] | null;
   whiteLevel: number | null;
-  /** Needed to move these pixels into another camera's native space. */
+  /** Needed so the calibration written into the output describes these pixels. */
   cameraColor?: CameraColor | null;
+  forwardMatrix1?: Matrix3 | null;
+  forwardMatrix2?: Matrix3 | null;
   notes?: string[];
   data: Uint16Array;
 }
@@ -501,13 +505,15 @@ function rangesFor(reader: TiffReader, ifd: TiffIfd): { mode: "strips" | "tiles"
 // whose pixels came from an entirely different camera.
 // The calibration a DNG carries for its own sensor: two matrices bracketing a
 // pair of illuminants, plus the neutral point of the shot.
+export function readMatrixTag(reader: TiffReader, ifd: TiffIfd, tag: number): Matrix3 | null {
+  const entry = reader.tag(ifd, tag);
+  if (!entry || entry.count !== 9) return null;
+  const values = reader.rationalValues(entry, true);
+  return values ? (values as Matrix3) : null;
+}
+
 export function readCameraColor(reader: TiffReader, ifd: TiffIfd): CameraColor {
-  const matrix = (tag: number): Matrix3 | null => {
-    const entry = reader.tag(ifd, tag);
-    if (!entry || entry.count !== 9) return null;
-    const values = reader.rationalValues(entry, true);
-    return values ? (values as Matrix3) : null;
-  };
+  const matrix = (tag: number): Matrix3 | null => readMatrixTag(reader, ifd, tag);
   const neutral = (): Vector3 | null => {
     const entry = reader.tag(ifd, 50728);
     if (!entry || entry.count !== 3) return null;
@@ -620,6 +626,8 @@ export function inspectDng(buffer: ArrayBuffer, fileName = "local.dng"): DngAnal
     previewPayloadBytes: allImageBytes - rawPayloadBytes,
     referencedRanges: mergeRanges(referencedRanges(reader, ifds), buffer.byteLength),
     cameraColor: readCameraColor(reader, root),
+    forwardMatrix1: readMatrixTag(reader, root, 50964),
+    forwardMatrix2: readMatrixTag(reader, root, 50965),
     reader,
     rawIfd,
   };
@@ -915,6 +923,8 @@ export async function decodeUncompressedDngSource(file: File): Promise<DecodedPi
     blackLevel2x2: decodeBlackLevel(analysis.blackLevel, analysis.blackLevelRepeatDim, analysis.blackLevelType),
     whiteLevel: decodeWhiteLevel(analysis.whiteLevel),
     cameraColor: analysis.cameraColor,
+    forwardMatrix1: analysis.forwardMatrix1,
+    forwardMatrix2: analysis.forwardMatrix2,
     data,
   };
 }
@@ -988,52 +998,69 @@ function writeRationalEntry(
   return true;
 }
 
-export interface ColorTransfer {
-  gain: Vector3;
-  neutral: Vector3;
+export interface ColorCalibration {
+  /** Tags written into the output, for reporting. */
+  written: string[];
+  /** Shell tags dropped because the source has no counterpart. */
+  dropped: number[];
   kelvin: number;
 }
 
-// Moves the source pixels onto the target's neutral with a per-channel gain.
-// The shell keeps every one of its own colour tags — ColorMatrix, ForwardMatrix
-// and the profile tables — so the target camera's profile applies to the result
-// exactly as it would to its own files.
-function planColorTransfer(source: CameraColor, target: CameraColor): ColorTransfer | null {
-  if (!source.asShotNeutral) return null;
-  const transfer = computeTransfer(source, target);
-  if (!transfer) return null;
-  const gain = diagonalGain(transfer.matrix, source.asShotNeutral);
-  if (!gain) return null;
-  return { gain, neutral: gainedNeutral(source.asShotNeutral, gain), kelvin: transfer.kelvin };
-}
+// DNG's colour chain has two halves, and they belong to different cameras here:
+//
+//   ColorMatrix / ForwardMatrix   camera calibration — describes a sensor's
+//                                 spectral response, so it must describe the
+//                                 pixels actually present in the file
+//   HueSatMap / LookTable / curve style — operates in profile space, unrelated
+//                                 to which sensor produced the data
+//
+// So the calibration follows the pixels (source) while the style stays with the
+// shell (target). Nothing in the mosaic is touched, which is what keeps this
+// free of the false colour any cross-channel pixel transform would introduce.
+function writeCalibration(
+  reader: TiffReader,
+  root: TiffIfd,
+  source: CameraColor,
+  sourceForward: { forward1: Matrix3 | null; forward2: Matrix3 | null },
+): ColorCalibration {
+  const written: string[] = [];
+  const dropped: number[] = [];
 
-// Maps a per-channel gain onto the four positions of the CFA cell, so the
-// encoder never has to know anything about colour.
-function cfaChannelGain(cfaPatternHex: string | null, gain: Vector3): [number, number, number, number] | null {
-  if (!cfaPatternHex || cfaPatternHex.length !== 8) return null;
-  const out: number[] = [];
-  for (let index = 0; index < 4; index += 1) {
-    const channel = Number.parseInt(cfaPatternHex.slice(index * 2, index * 2 + 2), 16);
-    if (!Number.isFinite(channel) || channel > 2) return null;
-    out.push(gain[channel]);
-  }
-  return [out[0], out[1], out[2], out[3]];
-}
-
-// The shell's own calibration, read from the sparse payload laid back out at
-// its original offsets.
-function readShellCameraColor(payload: Uint8Array, manifest: ShellManifest): CameraColor | null {
-  try {
-    const full = new Uint8Array(manifest.originalSize);
-    for (const range of manifest.keptRanges) {
-      if (range.offset + range.length > full.length) continue;
-      full.set(payload.subarray(range.blobOffset, range.blobOffset + range.length), range.offset);
+  // A single-calibration source (every vendor RAW, via LibRaw's table) must
+  // fill both slots: leaving the shell's other matrix in place would have a
+  // converter interpolate between two different cameras.
+  const single = source.colorMatrix1 && source.colorMatrix2
+    ? null
+    : source.colorMatrix2 ?? source.colorMatrix1;
+  const matrices: [number, Matrix3 | null, string][] = [
+    [50721, single ?? source.colorMatrix1, "ColorMatrix1"],
+    [50722, single ?? source.colorMatrix2, "ColorMatrix2"],
+    [50964, sourceForward.forward1, "ForwardMatrix1"],
+    [50965, sourceForward.forward2, "ForwardMatrix2"],
+  ];
+  for (const [tag, values, label] of matrices) {
+    if (values) {
+      if (writeRationalEntry(reader, root, tag, Array.from(values), true)) written.push(label);
+    } else if ((tag === 50964 || tag === 50965) && reader.tag(root, tag)) {
+      // A ForwardMatrix belonging to the shell would be applied to the source's
+      // native space. Dropping it makes a converter fall back to inv(ColorMatrix),
+      // which is correct here; the style tables are unaffected either way.
+      dropped.push(tag);
     }
-    const reader = new TiffReader(full.buffer as ArrayBuffer);
-    return readCameraColor(reader, reader.readIfd(reader.firstIfdOffset));
-  } catch {
-    return null;
   }
+
+  if (source.asShotNeutral
+    && writeRationalEntry(reader, root, 50728, Array.from(source.asShotNeutral), false)) {
+    written.push("AsShotNeutral");
+  }
+
+  const illuminant1 = reader.tag(root, 50778);
+  if (illuminant1) reader.updateEntry(illuminant1, [source.illuminant1]);
+  const illuminant2 = reader.tag(root, 50779);
+  if (illuminant2) reader.updateEntry(illuminant2, [source.illuminant2]);
+
+  if (single) written.push("（源只有一份标定，两个光源槽填同一矩阵）");
+  return { written, dropped, kelvin: shotKelvin(source) };
 }
 
 function readAsShotNeutral(reader: TiffReader): [number, number, number] | null {
@@ -1124,17 +1151,8 @@ export async function applyDecodedRawShell(source: DecodedPixelSource, shellBlob
     ? { sourceBlack: source.blackLevel2x2, sourceWhite: source.whiteLevel, shellBlack, shellWhite }
     : null;
 
-  // Per-channel gain carrying the source's neutral onto the target's. Folded
-  // into the same pass as the level mapping, and diagonal by construction so no
-  // neighbour is ever consulted.
-  const shellColor = readShellCameraColor(payload, manifest);
-  const colorTransfer = source.cameraColor && shellColor
-    ? planColorTransfer(source.cameraColor, shellColor)
-    : null;
-  const channelGain = colorTransfer
-    ? cfaChannelGain(source.cfaPatternHex, colorTransfer.gain)
-    : null;
-  const raw = encodeRawBytes(source.data, source.width, manifest.byteOrder, mapping, channelGain);
+  // Pixels are written untouched: the calibration is what changes.
+  const raw = encodeRawBytes(source.data, source.width, manifest.byteOrder, mapping, null);
 
   // Kept bytes must stay at their original offsets — IFD entries point at them
   // absolutely — so the output only has to reach the end of the last kept byte.
@@ -1178,23 +1196,24 @@ export async function applyDecodedRawShell(source: DecodedPixelSource, shellBlob
   rewriteRawStorage(reader, rawIfd, stripOffset, source, raw.length);
 
   const colorNotes: string[] = [];
-  if (colorTransfer) {
-    // Only the neutral point moves; the shell's ColorMatrix, ForwardMatrix and
-    // profile tables stay exactly as they were.
-    const written = writeRationalEntry(reader, reader.readIfd(reader.firstIfdOffset), 50728,
-      Array.from(colorTransfer.neutral), false);
-    colorNotes.push(`按 ${colorTransfer.kelvin.toFixed(0)} K 施加逐通道增益 ` +
-      `${colorTransfer.gain.map((value) => value.toFixed(4)).join(" / ")}，未跨通道混合`);
-    colorNotes.push(written
-      ? `AsShotNeutral 改为 ${colorTransfer.neutral.map((value) => value.toFixed(4)).join(" / ")}，壳的 ColorMatrix 与 profile 表原样保留`
-      : "壳的 AsShotNeutral 无法改写，白平衡可能偏移");
-  } else if (!source.cameraColor) {
-    colorNotes.push("源没有色彩标定，未做通道增益；颜色会按壳相机的光谱响应解释");
+  let dropTags: number[] = [];
+  if (source.cameraColor && (source.cameraColor.colorMatrix1 || source.cameraColor.colorMatrix2)) {
+    const calibration = writeCalibration(
+      reader,
+      reader.readIfd(reader.firstIfdOffset),
+      source.cameraColor,
+      { forward1: source.forwardMatrix1 ?? null, forward2: source.forwardMatrix2 ?? null },
+    );
+    dropTags = calibration.dropped;
+    colorNotes.push(`标定改为源相机的（拍摄色温约 ${calibration.kelvin.toFixed(0)} K）：${calibration.written.join("、")}`);
+    colorNotes.push(calibration.dropped.length
+      ? "源没有 ForwardMatrix，已移除壳的那一份，转换器回退到 inv(ColorMatrix)；壳的风格表（HueSatMap / LookTable / 色调曲线）保留"
+      : "壳的风格表（HueSatMap / LookTable / 色调曲线）保留，像素一个字节未动");
   } else {
-    colorNotes.push("壳缺少可用的 ColorMatrix，未做通道增益");
+    colorNotes.push("源没有色彩标定，保留壳的标定；颜色会按壳相机的光谱响应解释");
   }
 
-  relocateRootIfd(reader, rootOffset, manifest.raw.ifdOffset, thumbnail, thumbnailOffset);
+  relocateRootIfd(reader, rootOffset, manifest.raw.ifdOffset, thumbnail, thumbnailOffset, dropTags);
 
   const outputAnalysis = inspectDng(output.buffer, "output.dng");
   assertRange(outputAnalysis.width === source.width && outputAnalysis.height === source.height, "输出尺寸回读失败");

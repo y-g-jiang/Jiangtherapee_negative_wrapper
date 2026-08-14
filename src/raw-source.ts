@@ -25,6 +25,10 @@ export interface PixelSourceInspection {
   // run first, so the check-up reports these as pending rather than guessing.
   blackLevel2x2: [number, number, number, number] | null;
   whiteLevel: number | null;
+  /** The container's own calibration, when the file has one. */
+  cameraColor: CameraColor | null;
+  forwardMatrix1: Matrix3 | null;
+  forwardMatrix2: Matrix3 | null;
 }
 
 interface WorkerResponse {
@@ -75,7 +79,14 @@ function fromContainer(file: File, analysis: DngAnalysis): PixelSourceInspection
     cfaPatternHex: analysis.cfaPatternHex,
     blackLevel2x2: decodeBlackLevel(analysis.blackLevel, analysis.blackLevelRepeatDim, analysis.blackLevelType),
     whiteLevel: decodeWhiteLevel(analysis.whiteLevel),
+    cameraColor: hasMatrix(analysis.cameraColor) ? analysis.cameraColor : null,
+    forwardMatrix1: analysis.forwardMatrix1,
+    forwardMatrix2: analysis.forwardMatrix2,
   };
+}
+
+function hasMatrix(color: CameraColor | null | undefined): boolean {
+  return !!color && !!(color.colorMatrix1 || color.colorMatrix2);
 }
 
 export async function inspectPixelSource(file: File): Promise<PixelSourceInspection> {
@@ -99,6 +110,9 @@ export async function inspectPixelSource(file: File): Promise<PixelSourceInspect
       cfaPatternHex: null,
       blackLevel2x2: null,
       whiteLevel: null,
+      cameraColor: null,
+      forwardMatrix1: null,
+      forwardMatrix2: null,
     };
   }
 }
@@ -160,7 +174,15 @@ export async function decodePixelSource(
     cfaPatternHex: result.cfaPatternHex ?? inspection.cfaPatternHex,
     blackLevel2x2: normaliseLevels(result.blackLevel2x2),
     whiteLevel: result.whiteLevel ?? null,
-    cameraColor: normaliseCameraColor(result.cameraColor),
+    // A DNG states its own calibration, usually with two illuminants; LibRaw's
+    // table has a single D65 matrix keyed on the model name. Prefer what the
+    // file says about itself and fall back to the lookup only when it says
+    // nothing — which is every vendor RAW.
+    cameraColor: inspection.cameraColor ?? normaliseCameraColor(result.cameraColor),
+    // Only a DNG container states a ForwardMatrix; LibRaw's table has none, in
+    // which case the shell's is dropped rather than misapplied.
+    forwardMatrix1: inspection.forwardMatrix1,
+    forwardMatrix2: inspection.forwardMatrix2,
     notes: result.notes,
     data,
   };

@@ -210,18 +210,15 @@ export interface Transfer {
   targetMatrix: Matrix3;
 }
 
-// Per-channel gain instead of the full 3x3.
+// Per-channel gain carrying the source neutral onto the target's.
 //
-// A diagonal matrix touches no other channel, so it can be applied straight to
-// mosaiced data: every site only ever needs the value it already holds. Nothing
-// is interpolated, the channels keep identical high frequency, and demosaic
-// sees exactly the structure it expects — the false colour that any cross-
-// channel form introduces simply cannot arise.
-//
-// The gain is fixed by the neutral point rather than by the diagonal of M: what
-// matters most is that neutral stays neutral in the target's space. Cross-
-// channel colour correction is what is given up, and the shell keeps its own
-// ColorMatrix, ForwardMatrix and profile tables to do the rest.
+// Kept for reference, but NOT used to move pixels: white balance divides by
+// AsShotNeutral, so applying a gain and rewriting the neutral by the same gain
+// cancel exactly — measured at 9.0e-3 chroma difference against doing neither,
+// versus 3.4e-1 for the error being corrected. Any per-channel operation is
+// absorbed this way (von Kries), which is why real colour transfer has to be
+// cross-channel, and why this project instead makes the *calibration* follow
+// the pixels.
 export function diagonalGain(matrix: Matrix3, sourceNeutral: Vector3): Vector3 | null {
   const target = apply(matrix, sourceNeutral);
   if (!target.every((value) => value > 0) || !sourceNeutral.every((value) => value > 0)) return null;
