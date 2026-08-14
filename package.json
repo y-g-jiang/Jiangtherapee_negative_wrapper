@@ -1,7 +1,7 @@
 {
   "name": "dng-shell-lab",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "把一组像素装进另一台相机的机身：纯本地的 DNG 脱壳与套壳工具",
   "author": "y-g-jiang",
   "type": "module",

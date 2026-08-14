@@ -127,7 +127,10 @@ for (const input of inputs) {
   console.log(`  原始 ${(manifest.originalSize / 1e6).toFixed(1)} MB -> 壳 ${(blob.size / 1e6).toFixed(2)} MB` +
     `（剥离 RAW ${(manifest.removedRawBytes / 1e6).toFixed(1)} MB、预览 ${((manifest.removedPreviewBytes ?? 0) / 1e6).toFixed(2)} MB）`);
   console.log(`  black ${JSON.stringify(analysis.blackLevel)} type=${analysis.blackLevelType} repeat=${JSON.stringify(analysis.blackLevelRepeatDim)} white ${JSON.stringify(analysis.whiteLevel)}`);
-  console.log(`  壳内保留的可识别元数据: ${privacy.length ? privacy.join(", ") : "无"}`);
+  const stripped = manifest.strippedTags ?? [];
+  if (stripped.length) console.log(`  已从壳中删除: ${stripped.join("、")}`);
+  const remaining = privacy.filter((item) => !stripped.some((tag) => item.startsWith(tag)));
+  console.log(`  壳内保留的可识别元数据: ${remaining.length ? remaining.join(", ") : "无"}`);
 }
 
 catalog.shellCount = catalog.shells.length;

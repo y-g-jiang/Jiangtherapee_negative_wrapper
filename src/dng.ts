@@ -105,6 +105,8 @@ interface ShellManifest {
   /** Preview payloads stripped alongside the RAW. Absent in pre-0.3 shells,
    *  which still carry the previews of the photo they were made from. */
   removedPreviewBytes?: number;
+  /** Authorship tags removed from IFD0 when the shell was made. */
+  strippedTags?: string[];
 }
 
 interface TiffEntry {
@@ -629,8 +631,27 @@ async function sha256(value: Blob | ArrayBuffer): Promise<string> {
   return hex(new Uint8Array(digest));
 }
 
+// Authorship travels with a shell into every file made from it, and the person
+// named is usually not the one wrapping pixels. Dropping the entries also drops
+// their data: nothing references it any more, so it never reaches the shell.
+const IDENTITY_TAGS = [315, 33432]; // Artist, Copyright
+
 export async function extractDngShell(file: File): Promise<ExtractedShell> {
-  const buffer = await file.arrayBuffer();
+  const original = await file.arrayBuffer();
+  const buffer = original.slice(0);
+  const stripped: string[] = [];
+  {
+    const reader = new TiffReader(buffer);
+    const root = reader.readIfd(reader.firstIfdOffset);
+    const drop = root.entries.filter((entry) => IDENTITY_TAGS.includes(entry.tag));
+    if (drop.length) {
+      for (const entry of drop) stripped.push(entry.tag === 315 ? "Artist" : "Copyright");
+      reader.rewriteIfd(root, root.entries
+        .filter((entry) => !IDENTITY_TAGS.includes(entry.tag))
+        .map((entry) => reader.packedEntry(entry)));
+    }
+  }
+  const workingBytes = new Uint8Array(buffer);
   const analysis = inspectDng(buffer, file.name);
   const removed = mergeRanges(analysis.allImageRanges, file.size);
   // Keep only what the structure references, rather than everything that is not
@@ -648,7 +669,7 @@ export async function extractDngShell(file: File): Promise<ExtractedShell> {
     sourceFileName: file.name,
     sourceUrl: null,
     license: null,
-    sourceSha256: await sha256(buffer),
+    sourceSha256: await sha256(original),
     originalSize: file.size,
     byteOrder: analysis.byteOrder,
     classicTiff: true,
@@ -677,13 +698,14 @@ export async function extractDngShell(file: File): Promise<ExtractedShell> {
     shellPayloadBytes: blobOffset,
     removedRawBytes: analysis.rawPayloadBytes,
     removedPreviewBytes: analysis.previewPayloadBytes,
+    strippedTags: stripped,
   };
   const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
   const header = new Uint8Array(SHELL_HEADER_BYTES);
   header.set(SHELL_MAGIC);
   new DataView(header.buffer).setUint32(8, manifestBytes.length, true);
   const parts: BlobPart[] = [header, manifestBytes];
-  for (const range of kept) parts.push(file.slice(range.offset, range.offset + range.length));
+  for (const range of kept) parts.push(workingBytes.slice(range.offset, range.offset + range.length));
   const blob = new Blob(parts, { type: "application/x-dng-shell" });
   const fileName = `${file.name.replace(/\.dng$/i, "")}.dngshell`;
   const record: ShellRecord = {

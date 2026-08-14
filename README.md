@@ -20,7 +20,7 @@ pnpm dev -- --port 4173
 套壳、改 IFD、生成文件全在内存中完成，服务器只负责把静态文件发过来。这个程序没有后端
 可以上传照片。
 
-包含源码与预构建 `dist` 的完整发布包位于 `releases/Jiangtherapee_negative_wrapper-0.5.0.zip`，
+包含源码与预构建 `dist` 的完整发布包位于 `releases/Jiangtherapee_negative_wrapper-0.5.1.zip`，
 其中的 `codec-build/` 是 wasm 的构建源，随包分发以满足 LibRaw 的 LGPL 要求。
 
 `releases/Jiangtherapee_negative_wrapper-0.1.0.zip` 是本轮正确性修复之前的包，仅作历史保留：
@@ -135,11 +135,11 @@ pnpm smoke:codec -- "C:\path\to\input.raw"
 - 壳保留的元数据若落在 RAW payload 之后，输出会在原 payload 位置留下空洞
   （PENTAX K-r 壳约 11.8 MB，三个主力壳无此问题）。要消除它得重定位全部条目偏移，
   收益不抵风险，暂不做。
-- 壳不含照片内容，但保留全部 EXIF，**包括机身与镜头序列号、拍摄时间、作者与版权字段**。
-  这些会被每一张套壳输出继承：Leica Q2 壳带机身号 `5353060` 与 2019-02-26，
-  Canon EOS 5D Mark III 壳带 `Artist = Jeff Keller`，Hasselblad X1D 壳带
-  `Copyright = Hasselblad X1D`。这是刻意保留的现状——壳要像一台真实相机的文件。
-  若要发布自己的壳，`make-shell.mjs` 会先报告壳里残留了哪些可识别字段，看一眼再决定。
+- 脱壳会删除 `Artist` 与 `Copyright`：署名与版权属于拍摄那张原片的人，不该随壳
+  传进别人做的每一个文件。其余 EXIF 全部保留，**包括机身与镜头序列号、拍摄时间**，
+  它们会被每一张套壳输出继承——例如 Leica Q2 壳带 `5353060` 与 2019-02-26，
+  Canon EOS 5D Mark III 壳带 `152028000107` 与 `EF85mm f/1.8 USM`。这是刻意保留的：
+  壳要像一台真实相机的文件。`make-shell.mjs` 会报告删掉了什么、还留着什么。
 - 缩略图用 2×2 binning 生成，只做白平衡与 sRGB 编码，不套用壳的色彩矩阵，因此色彩是
   近似的；它的用途是确认内容与方向，不是校色。
 - 24 MP 解码数组约 48 MB；96 MP 约 192 MB。worker 会在解码后终止，但封装阶段仍需要数组和输出缓冲同时驻留。
